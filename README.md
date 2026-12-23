@@ -16,7 +16,7 @@ in the adapter.
 |------|------|-----------|
 | OFT | `contracts/` | `EtherfiOFTUpgradeable` (L2 token), `EtherFiOFTAdapterUpgradeable` (mainnet lockbox) |
 | Rate limiting | `contracts/` | `PairwiseRateLimiter`, `PausableUntil` |
-| OFT controls | `contracts/` | `OFTControls` (guardian pause, lane pause, allowlist, bridge fee, credit redirect) |
+| OFT controls | `contracts/` | `OFTControls` (lane pause, allowlist, credit redirect, message operator calls) |
 | Governance | `contracts/` | `EtherFiTimelock` |
 | Native minting | `contracts/native-minting/` | `EtherfiL1SyncPoolETH`, `EtherfiL2ExchangeRateProvider`, `BucketRateLimiter`, `DummyTokenUpgradeable` |
 | L2 sync pools | `contracts/native-minting/l2-syncpools/` | OP Stack, Scroll, and Hydra (Berachain) sync pools |
