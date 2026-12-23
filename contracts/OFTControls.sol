@@ -5,19 +5,19 @@ import {Origin} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILa
 import {OAppCoreUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/OAppCoreUpgradeable.sol";
 import {AllowlistBaseUpgradeable} from "@layerzerolabs/utils-upgradeable-evm-contracts/contracts/allowlist/AllowlistBaseUpgradeable.sol";
 import {CreditRedirectBaseUpgradeable} from "@layerzerolabs/utils-upgradeable-evm-contracts/contracts/credit-redirect/CreditRedirectBaseUpgradeable.sol";
+import {LanePause} from "./LanePause.sol";
 
 /**
  * @title OFT controls
- * @dev Wires the LayerZero 4.0.27 allowlist and credit redirect modules into the weETH OFT and adapter, and
- * adds the two small pieces those modules do not cover:
- * - Lane pause per peer endpoint id. LayerZero's PauseByID module cannot be inherited next to OpenZeppelin
- *   Pausable (both declare `Paused` and `whenNotPaused`), and the global pause stays on OpenZeppelin Pausable.
- * - Message operator calls into the endpoint (skip, clear, nilify, burn), as LayerZero's messaging channel
- *   module needs a newer OApp base than these proxies run.
+ * @dev Wires the LayerZero 4.0.27 allowlist and credit redirect modules and the shared LanePause module into
+ * the weETH OFT and adapter, behind the repo's existing roles. LayerZero's PauseByID module cannot be inherited
+ * next to OpenZeppelin Pausable (both declare `Paused` and `whenNotPaused`), so lane pause is LanePause and the
+ * global pause stays on OpenZeppelin Pausable. Message operator calls into the endpoint (skip, clear, nilify,
+ * burn) are custom, as LayerZero's messaging channel module needs a newer OApp base than these proxies run.
  * Every control is off after the upgrade: no lane is paused, the allowlist mode is Open and credit redirect
  * is disabled. All new state lives in namespaced (ERC-7201) storage.
  */
-abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, CreditRedirectBaseUpgradeable {
+abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, CreditRedirectBaseUpgradeable, LanePause {
     /// @dev Roles the controls need. Each concrete contract maps these to its own role system.
     enum ControlRole {
         PAUSER,
@@ -27,33 +27,15 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
         MESSAGE_OPERATOR
     }
 
-    /// @custom:storage-location erc7201:etherfi.storage.OFTControls.LanePause
-    struct LanePauseStorage {
-        mapping(uint32 eid => bool paused) paused;
-    }
-
-    // keccak256(abi.encode(uint256(keccak256("etherfi.storage.OFTControls.LanePause")) - 1)) & ~bytes32(uint256(0xff))
-    bytes32 private constant LANE_PAUSE_STORAGE_LOCATION =
-        0xf5e07c24aa97361d9e28da9bb4acbbff4c757b8632cfb9a116efef5271709000;
-
-    event LanePauseSet(uint32 indexed eid, bool paused);
-
-    error LanePaused(uint32 eid);
     error CreditRedirectNotSet();
 
     /// @dev Reverts unless the caller holds `role` in the concrete contract's role system.
     function _checkControlRole(ControlRole role) internal view virtual;
 
-    function isLanePaused(uint32 eid) public view returns (bool) {
-        return _getLanePauseStorage().paused[eid];
-    }
-
     /// @notice Pauses a lane with the PAUSER role, unpauses it with the UNPAUSER role.
     function setLanePaused(uint32 eid, bool paused) external {
         _checkControlRole(paused ? ControlRole.PAUSER : ControlRole.UNPAUSER);
-        _getLanePauseStorage().paused[eid] = paused;
-        // forge-lint: disable-next-line(reentrancy-events) the only call before it is the role read
-        emit LanePauseSet(eid, paused);
+        _setLanePaused(eid, paused);
     }
 
     /// @notice Blacklist or Whitelist mode needs credit redirect set first, so a blocked recipient's credit
@@ -100,17 +82,7 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
         endpoint.burn(address(this), _srcEid, _sender, _nonce, _payloadHash);
     }
 
-    function _requireLaneNotPaused(uint32 eid) internal view {
-        if (isLanePaused(eid)) revert LanePaused(eid);
-    }
-
     function _requireAllowlisted(address _user) internal view {
         if (!isAllowlisted(_user)) revert NotAllowlisted(_user, allowlistMode());
-    }
-
-    function _getLanePauseStorage() private pure returns (LanePauseStorage storage $) {
-        assembly {
-            $.slot := LANE_PAUSE_STORAGE_LOCATION
-        }
     }
 }

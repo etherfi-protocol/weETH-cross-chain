@@ -11,6 +11,7 @@ import {Origin} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/O
 
 import {EtherfiOFTUpgradeable} from "../contracts/EtherfiOFTUpgradeable.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
+import {LanePause} from "../contracts/LanePause.sol";
 import {PairwiseRateLimiter} from "../contracts/PairwiseRateLimiter.sol";
 import {OFTEndpointMock} from "./mock/OFTEndpointMock.sol";
 import {OFTControlsL2Base} from "./base/OFTControlsL2Base.sol";
@@ -221,9 +222,9 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         oft.setLanePaused(PEER_EID, true);
         assertTrue(oft.isLanePaused(PEER_EID));
 
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.LanePaused.selector, PEER_EID));
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePaused.selector, PEER_EID));
         this.sendExternal(user, 1 ether);
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.LanePaused.selector, PEER_EID));
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePaused.selector, PEER_EID));
         this.receiveExternal(user2, 1 ether);
 
         // an unrelated lane keeps working
@@ -242,6 +243,25 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         vm.prank(pauser);
         vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
         oft.setLanePaused(PEER_EID, false);
+    }
+
+    function test_LanePause_SameStateReverts() public {
+        vm.prank(unpauser);
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePauseUnchanged.selector, PEER_EID, false));
+        oft.setLanePaused(PEER_EID, false);
+        vm.startPrank(pauser);
+        oft.setLanePaused(PEER_EID, true);
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePauseUnchanged.selector, PEER_EID, true));
+        oft.setLanePaused(PEER_EID, true);
+        vm.stopPrank();
+    }
+
+    function test_LanePause_StorageSlotIsTheSharedNamespace() public {
+        bytes32 slot = keccak256(abi.encode(uint256(keccak256("etherfi.storage.LanePause")) - 1)) & ~bytes32(uint256(0xff));
+        assertEq(slot, 0x577f33f768867bf7be7ab5578f7e38d2935e0b65c888fda3acd8a5012107ba00);
+        vm.prank(pauser);
+        oft.setLanePaused(PEER_EID, true);
+        assertEq(uint256(vm.load(address(oft), keccak256(abi.encode(PEER_EID, slot)))), 1);
     }
 
     function test_GlobalPause_StopsSyncPoolMint() public {

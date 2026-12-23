@@ -20,6 +20,7 @@ import {Origin} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/O
 
 import {EtherfiOFTAdapterUpgradeable} from "../contracts/EtherFiOFTAdapterUpgradeable.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
+import {LanePause} from "../contracts/LanePause.sol";
 import {PairwiseRateLimiter} from "../contracts/PairwiseRateLimiter.sol";
 import {OFTEndpointMock} from "./mock/OFTEndpointMock.sol";
 
@@ -258,9 +259,9 @@ contract OFTControlsAdapterTest is Test {
         vm.prank(pauser);
         adapter.setLanePaused(PEER_EID, true);
 
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.LanePaused.selector, PEER_EID));
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePaused.selector, PEER_EID));
         this.sendExternal(user, 1 ether);
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.LanePaused.selector, PEER_EID));
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePaused.selector, PEER_EID));
         this.receiveExternal(user2, 1 ether);
 
         vm.prank(unpauser);
