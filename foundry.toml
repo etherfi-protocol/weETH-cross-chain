@@ -19,6 +19,12 @@ solc_version = "0.8.22"
 # remove the hash of the metadata for more deterministic code 
 bytecode_hash = 'none'
 
+[lint]
+# LanePause.sol is shared byte for byte with the other ether.fi OFT repos, so it cannot carry inline lint
+# comments. Its one finding, reentrancy-events, follows the callers' internal role read; the file makes no
+# external calls.
+ignore = ["contracts/LanePause.sol"]
+
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
 
 # zkSync Era source-verification profile: zksolc cannot compile some test/script files
