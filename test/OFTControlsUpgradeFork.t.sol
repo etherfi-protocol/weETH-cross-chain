@@ -8,6 +8,7 @@ import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/Pau
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
 import {ICreditRedirect} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
 import {ILayerZeroEndpointV2, Origin} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {IOFT, SendParam, OFTReceipt, MessagingFee, MessagingReceipt} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 
 import {EtherfiOFTUpgradeable} from "../contracts/EtherfiOFTUpgradeable.sol";
@@ -19,6 +20,10 @@ import {UpgradeBatch} from "../scripts/oft-controls/UpgradeBatch.s.sol";
 interface IOFTCommon {
     function owner() external view returns (address);
     function peers(uint32 eid) external view returns (bytes32);
+}
+
+interface IEndpointDelegates {
+    function delegates(address oapp) external view returns (address);
 }
 
 interface ITimelockDelay {
@@ -33,6 +38,8 @@ interface ITimelockDelay {
  *    through the real endpoint.
  * 3. The controls work with the role holders the batch granted, and the message operator calls act on packets
  *    verified on the live endpoint by the live receive library.
+ * 4. The UNPAUSER can revoke a pauser and block a pathway with the chain's BlockedMessageLib; only the LayerZero
+ *    delegate (the owner timelock) can restore the libraries.
  *
  * Reads the RPC from registry/chains.json, or from WEETH_RPC_<chain> when set. WEETH_FORK_BLOCK_<chain> pins
  * the block. Run one chain at a time:
@@ -121,6 +128,9 @@ contract OFTControlsUpgradeForkTest is Test {
         _globalPauseWorks(c);
         _lanePauseWorks(c);
         _blacklistWorks(c);
+        // before the aggregate check, which leaves no inbound room on Ethereum
+        _revokePauserWorks(c);
+        _blockPathwayWorks(c);
         if (c.adapter) _aggregateCapWorks(c);
         _messageOperatorWorksOnVerifiedPackets(c);
     }
@@ -351,7 +361,14 @@ contract OFTControlsUpgradeForkTest is Test {
     }
 
     function _send(Target memory c, address from, uint256 amount) internal returns (bool ok, OFTReceipt memory receipt) {
-        SendParam memory param = SendParam(c.peerEid, bytes32(uint256(uint160(from))), amount, 0, "", "", "");
+        return _sendTo(c, c.peerEid, from, amount);
+    }
+
+    function _sendTo(Target memory c, uint32 dstEid, address from, uint256 amount)
+        internal
+        returns (bool ok, OFTReceipt memory receipt)
+    {
+        SendParam memory param = SendParam(dstEid, bytes32(uint256(uint160(from))), amount, 0, "", "", "");
         MessagingFee memory fee = EtherfiOFTUpgradeable(c.oft).quoteSend(param, false);
         assertGt(fee.nativeFee, 0, "quoteSend returned no fee");
         vm.deal(from, fee.nativeFee + 1 ether);
@@ -509,8 +526,15 @@ contract OFTControlsUpgradeForkTest is Test {
     // ---------------------------------------------------------------------------------------------
 
     function _verify(Target memory c, uint64 nonce, bytes32 guid, bytes memory message) internal returns (Origin memory origin) {
-        origin = Origin(c.peerEid, IOFTCommon(c.oft).peers(c.peerEid), nonce);
-        (address receiveLib, ) = ILayerZeroEndpointV2(c.endpoint).getReceiveLibrary(c.oft, c.peerEid);
+        return _verifyOn(c, c.peerEid, nonce, guid, message);
+    }
+
+    function _verifyOn(Target memory c, uint32 eid, uint64 nonce, bytes32 guid, bytes memory message)
+        internal
+        returns (Origin memory origin)
+    {
+        origin = Origin(eid, IOFTCommon(c.oft).peers(eid), nonce);
+        (address receiveLib, ) = ILayerZeroEndpointV2(c.endpoint).getReceiveLibrary(c.oft, eid);
         vm.prank(receiveLib);
         ILayerZeroEndpointV2(c.endpoint).verify(origin, c.oft, keccak256(abi.encodePacked(guid, message)));
     }
@@ -559,5 +583,168 @@ contract OFTControlsUpgradeForkTest is Test {
         oft.burn(c.peerEid, peer, n + 4, keccak256(abi.encodePacked(bytes32("burn"), message)));
         assertEq(ep.inboundPayloadHash(c.oft, c.peerEid, peer, n + 4), bytes32(0), "burn");
         assertEq(_balance(c, user2), user2Before, "burn credited the recipient");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 5. UNPAUSER: revoke a pauser, block a pathway
+    // ---------------------------------------------------------------------------------------------
+
+    function _hasPauser(Target memory c, address who) internal view returns (bool) {
+        if (c.adapter) return EtherfiOFTAdapterUpgradeable(c.oft).hasRole(keccak256("PAUSER_ROLE"), who);
+        return EtherfiOFTUpgradeable(c.oft).hasRole(who, 2);
+    }
+
+    function _revokePauserWorks(Target memory c) internal {
+        address pauser = _policyAddress(c, "pauser");
+        address unpauser = _policyAddress(c, "unpauser");
+        address blacklister = _policyAddress(c, "blacklister");
+        assertTrue(_hasPauser(c, pauser), "policy pauser holds PAUSER");
+
+        // only the UNPAUSER: the pauser and the owner timelock cannot use it
+        address[2] memory notUnpauser = [pauser, _owner(c)];
+        for (uint256 i = 0; i < notUnpauser.length; i++) {
+            vm.prank(notUnpauser[i]);
+            (bool ok, ) = c.oft.call(abi.encodeWithSignature("revokePauser(address)", pauser));
+            assertFalse(ok, "revokePauser by a non-UNPAUSER");
+        }
+        vm.prank(unpauser);
+        vm.expectRevert(abi.encodeWithSelector(OFTControls.NotPauser.selector, user));
+        EtherfiOFTUpgradeable(c.oft).revokePauser(user);
+
+        vm.prank(unpauser);
+        EtherfiOFTUpgradeable(c.oft).revokePauser(pauser);
+        assertFalse(_hasPauser(c, pauser), "pauser kept PAUSER");
+        if (c.adapter) {
+            EtherfiOFTAdapterUpgradeable a = EtherfiOFTAdapterUpgradeable(c.oft);
+            assertTrue(a.hasRole(a.UNPAUSER_ROLE(), unpauser), "unpauser kept");
+            assertTrue(a.hasRole(a.BLACKLISTER_ROLE(), blacklister), "blacklister kept");
+        } else {
+            assertTrue(EtherfiOFTUpgradeable(c.oft).hasRole(unpauser, 3), "unpauser kept");
+            assertTrue(EtherfiOFTUpgradeable(c.oft).hasRole(blacklister, 4), "blacklister kept");
+        }
+
+        vm.prank(pauser);
+        (bool paused, ) = c.oft.call(abi.encodeCall(EtherfiOFTUpgradeable.pauseBridge, ()));
+        assertFalse(paused, "revoked pauser paused the bridge");
+        vm.prank(pauser);
+        (paused, ) = c.oft.call(abi.encodeCall(OFTControls.setLanePaused, (c.peerEid, true)));
+        assertFalse(paused, "revoked pauser paused a lane");
+        (bool ok, ) = _send(c, user, 0.1 ether);
+        assertTrue(ok, "send after the revoke");
+    }
+
+    /// @dev A registry lane other than the test lane that has a peer and room both ways.
+    function _otherLane(Target memory c) internal view returns (uint32) {
+        string memory chains = vm.readFile("registry/chains.json");
+        string[] memory names = vm.parseJsonKeys(chains, "$");
+        for (uint256 i = 0; i < names.length; i++) {
+            uint32 eid = uint32(vm.parseJsonUint(chains, string.concat(".", names[i], ".L2_EID")));
+            if (eid == c.peerEid || IOFTCommon(c.oft).peers(eid) == bytes32(0)) continue;
+            (, uint256 canSend) = EtherfiOFTUpgradeable(c.oft).getAmountCanBeSent(eid);
+            (, uint256 canReceive) = EtherfiOFTUpgradeable(c.oft).getAmountCanBeReceived(eid);
+            if (canSend >= 0.1 ether && canReceive >= 0.1 ether) return eid;
+        }
+        revert("no second live lane");
+    }
+
+    /// @dev Delivers a verified packet through the real endpoint, as an executor would.
+    function _execute(Target memory c, Origin memory origin, bytes32 guid, bytes memory message) internal returns (bool ok) {
+        (ok, ) = c.endpoint.call(abi.encodeCall(ILayerZeroEndpointV2.lzReceive, (origin, c.oft, guid, message, "")));
+    }
+
+    function _packet() internal view returns (bytes memory) {
+        return abi.encodePacked(bytes32(uint256(uint160(user2))), uint64(1e6));
+    }
+
+    function _blockPathwayWorks(Target memory c) internal {
+        assertEq(OFTControls(c.oft).BLOCKED_LIB(), c.blockedLib, "implementation BLOCKED_LIB");
+        assertTrue(ILayerZeroEndpointV2(c.endpoint).isRegisteredLibrary(c.blockedLib), "BLOCKED_LIB registered");
+        vm.prank(_owner(c));
+        vm.expectRevert();
+        OFTControls(c.oft).blockPathway(c.peerEid);
+
+        // two packets verified by the live receive library before the block
+        bytes32 peer = IOFTCommon(c.oft).peers(c.peerEid);
+        uint64 n = ILayerZeroEndpointV2(c.endpoint).inboundNonce(c.oft, c.peerEid, peer);
+        _verify(c, n + 1, bytes32("before1"), _packet());
+        _verify(c, n + 2, bytes32("before2"), _packet());
+
+        (address oldSendLib, address oldReceiveLib) = _blockAndCheck(c, n);
+        _verifiedPacketsStillExecute(c, n);
+        _otherLaneWorks(c);
+        _delegateRestores(c, n, oldSendLib, oldReceiveLib);
+    }
+
+    /// @dev After the block nothing new is verified or sent on the lane.
+    function _blockAndCheck(Target memory c, uint64 n) internal returns (address oldSendLib, address oldReceiveLib) {
+        ILayerZeroEndpointV2 ep = ILayerZeroEndpointV2(c.endpoint);
+        oldSendLib = ep.getSendLibrary(c.oft, c.peerEid);
+        (oldReceiveLib, ) = ep.getReceiveLibrary(c.oft, c.peerEid);
+        MessagingFee memory fee = EtherfiOFTUpgradeable(c.oft).quoteSend(_sendParam(c.peerEid, 0.1 ether), false);
+
+        vm.prank(_policyAddress(c, "unpauser"));
+        OFTControls(c.oft).blockPathway(c.peerEid);
+        assertEq(ep.getSendLibrary(c.oft, c.peerEid), c.blockedLib, "send library");
+        (address receiveLib, bool isDefault) = ep.getReceiveLibrary(c.oft, c.peerEid);
+        assertEq(receiveLib, c.blockedLib, "receive library");
+        assertFalse(isDefault, "receive library is the OApp's own");
+        assertFalse(ep.isValidReceiveLibrary(c.oft, c.peerEid, oldReceiveLib), "old receive library still valid");
+
+        Origin memory next = Origin(c.peerEid, IOFTCommon(c.oft).peers(c.peerEid), n + 3);
+        vm.prank(oldReceiveLib);
+        vm.expectRevert(Errors.LZ_InvalidReceiveLibrary.selector);
+        ep.verify(next, c.oft, keccak256("after"));
+
+        (bool ok, ) = c.oft.staticcall(abi.encodeCall(IOFT.quoteSend, (_sendParam(c.peerEid, 0.1 ether), false)));
+        assertFalse(ok, "quoteSend on a blocked lane");
+        vm.deal(user, fee.nativeFee + 1 ether);
+        vm.prank(user);
+        (ok, ) = c.oft.call{value: fee.nativeFee}(abi.encodeCall(IOFT.send, (_sendParam(c.peerEid, 0.1 ether), fee, user)));
+        assertFalse(ok, "send on a blocked lane");
+    }
+
+    /// @dev Packets verified before the block still execute; the lane pause is what holds them.
+    function _verifiedPacketsStillExecute(Target memory c, uint64 n) internal {
+        bytes32 peer = IOFTCommon(c.oft).peers(c.peerEid);
+        uint256 before = _balance(c, user2);
+        assertTrue(_execute(c, Origin(c.peerEid, peer, n + 1), bytes32("before1"), _packet()), "executes after block");
+        assertEq(_balance(c, user2) - before, 1 ether, "verified packet credited");
+
+        address pauser = _policyAddress(c, "pauser");
+        vm.prank(_owner(c));
+        if (c.adapter) EtherfiOFTAdapterUpgradeable(c.oft).grantRole(keccak256("PAUSER_ROLE"), pauser);
+        else EtherfiOFTUpgradeable(c.oft).setRole(pauser, 2, true);
+        vm.prank(pauser);
+        OFTControls(c.oft).setLanePaused(c.peerEid, true);
+        Origin memory second = Origin(c.peerEid, peer, n + 2);
+        assertFalse(_execute(c, second, bytes32("before2"), _packet()), "verified packet executed on a paused lane");
+        vm.prank(_policyAddress(c, "unpauser"));
+        OFTControls(c.oft).setLanePaused(c.peerEid, false);
+        assertTrue(_execute(c, second, bytes32("before2"), _packet()), "verified packet after the lane unpause");
+    }
+
+    function _otherLaneWorks(Target memory c) internal {
+        uint32 other = _otherLane(c);
+        bytes32 otherPeer = IOFTCommon(c.oft).peers(other);
+        uint64 nonce = ILayerZeroEndpointV2(c.endpoint).inboundNonce(c.oft, other, otherPeer) + 1;
+        Origin memory o = _verifyOn(c, other, nonce, bytes32("other"), _packet());
+        uint256 before = _balance(c, user2);
+        assertTrue(_execute(c, o, bytes32("other"), _packet()), "inbound on another lane");
+        assertEq(_balance(c, user2) - before, 1 ether, "other lane credited");
+        (bool ok, ) = _sendTo(c, other, user, 0.1 ether);
+        assertTrue(ok, "send on another lane");
+    }
+
+    /// @dev Only the delegate (the owner timelock) sets the libraries back.
+    function _delegateRestores(Target memory c, uint64 n, address oldSendLib, address oldReceiveLib) internal {
+        ILayerZeroEndpointV2 ep = ILayerZeroEndpointV2(c.endpoint);
+        assertEq(IEndpointDelegates(c.endpoint).delegates(c.oft), _owner(c), "delegate is the owner timelock");
+        vm.startPrank(_owner(c));
+        ep.setSendLibrary(c.oft, c.peerEid, oldSendLib);
+        ep.setReceiveLibrary(c.oft, c.peerEid, oldReceiveLib, 0);
+        vm.stopPrank();
+        (bool ok, ) = _send(c, user, 0.1 ether);
+        assertTrue(ok, "send after the delegate restores the libraries");
+        _verify(c, n + 3, bytes32("restored"), _packet());
     }
 }
