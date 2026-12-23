@@ -49,6 +49,7 @@ contract OFTControlsUpgradeForkTest is Test {
         string name;
         address oft;
         address endpoint;
+        address blockedLib;
         bool adapter;
         uint32 peerEid;
     }
@@ -91,8 +92,8 @@ contract OFTControlsUpgradeForkTest is Test {
         bytes32[] memory before = _snapshot(c);
         (address[] memory pausersBefore, address[] memory unpausersBefore) = _l2RoleHolders(c);
         address newImpl = c.adapter
-            ? address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, c.endpoint))
-            : address(new EtherfiOFTUpgradeable(c.endpoint));
+            ? address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, c.endpoint, c.blockedLib))
+            : address(new EtherfiOFTUpgradeable(c.endpoint, c.blockedLib));
         _upgradeThroughTimelocks(c, newImpl);
 
         bytes32[] memory afterUpgrade = _snapshot(c);
@@ -141,6 +142,7 @@ contract OFTControlsUpgradeForkTest is Test {
         c.name = name;
         c.oft = vm.parseJsonAddress(json, string.concat(p, ".OFT"));
         c.endpoint = vm.parseJsonAddress(json, string.concat(p, ".L2_ENDPOINT"));
+        c.blockedLib = vm.parseJsonAddress(json, string.concat(p, ".BLOCKED_LIB"));
         c.adapter = keccak256(bytes(name)) == keccak256("ethereum");
         // the lane we exercise: L2s talk to Ethereum, the L1 adapter talks to Base
         c.peerEid = c.adapter ? BASE_EID : ETH_EID;

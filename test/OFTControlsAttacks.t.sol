@@ -106,7 +106,7 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
     }
 
     function test_ImplementationCannotBeInitialized() public {
-        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint));
+        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint), makeAddr("blockedLib"));
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         impl.initialize("x", "x", attacker);
     }

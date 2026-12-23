@@ -7,7 +7,8 @@ import {MessagingParams, MessagingFee, MessagingReceipt, Origin} from "@layerzer
  * @title OFTEndpointMock
  * @dev Endpoint mock that accepts OFT sends and records the last message, so unit tests can run
  * the full `send` path without LayerZero libraries. It also records the last skip, clear, nilify or burn
- * call and, like EndpointV2, accepts them only from the OApp itself.
+ * call, and the last send or receive library change, and like EndpointV2 accepts them only from the OApp
+ * itself.
  */
 contract OFTEndpointMock {
     uint32 public immutable eid;
@@ -17,6 +18,8 @@ contract OFTEndpointMock {
     uint32 public lastDstEid;
     bytes public lastMessage;
     bytes public lastChannelCall;
+    bytes public lastSendLibraryCall;
+    bytes public lastReceiveLibraryCall;
 
     error Unauthorized();
 
@@ -51,6 +54,16 @@ contract OFTEndpointMock {
 
     function burn(address _oapp, uint32, bytes32, uint64, bytes32) external {
         _record(_oapp);
+    }
+
+    function setSendLibrary(address _oapp, uint32, address) external {
+        if (msg.sender != _oapp) revert Unauthorized();
+        lastSendLibraryCall = msg.data;
+    }
+
+    function setReceiveLibrary(address _oapp, uint32, address, uint256) external {
+        if (msg.sender != _oapp) revert Unauthorized();
+        lastReceiveLibraryCall = msg.data;
     }
 
     function _record(address _oapp) internal {

@@ -32,7 +32,8 @@ and recommended **deployer** Ledger `0x8D5AAc5d3d5cda4c404fA7ee31B0822B648Bb150`
 node tools/resolve-chain.mjs <chainKey> --rpc "$NEW_CHAIN_RPC_URL"
 ```
 
-Resolves the endpoint, send/receive 302 libraries, and the 4 policy DVNs
+Resolves the endpoint, send/receive 302 libraries, LayerZero's BlockedMessageLib
+(`BLOCKED_LIB`, an OFT implementation constructor argument), and the 4 policy DVNs
 (LayerZero Labs, Nethermind, Horizen, **P2P** — sorted ascending) from LayerZero
 metadata and writes them into `registry/chains.json`. Then hand-add the peer
 allow-list fields (`peerEids`, `peerOfts`, `peerLimits`, `peerWindows`) and set

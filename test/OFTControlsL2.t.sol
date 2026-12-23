@@ -361,7 +361,7 @@ contract OFTControlsL2Test is OFTControlsL2Base {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // UNPAUSER: revoke a pauser
+    // UNPAUSER: revoke a pauser, block a pathway
     // ---------------------------------------------------------------------------------------------
 
     function test_RevokePauser_RemovesPauserOnly() public {
@@ -406,5 +406,36 @@ contract OFTControlsL2Test is OFTControlsL2Base {
             oft.revokePauser(pauser);
         }
         assertTrue(oft.hasRole(pauser, oft.PAUSER_ROLE()));
+    }
+
+    function test_BlockPathway_SetsBlockedLibAsTheOApp() public {
+        assertEq(oft.BLOCKED_LIB(), blockedLib);
+        vm.prank(unpauser);
+        oft.blockPathway(PEER_EID);
+        assertEq(
+            endpoint.lastSendLibraryCall(),
+            abi.encodeWithSignature("setSendLibrary(address,uint32,address)", address(oft), PEER_EID, blockedLib)
+        );
+        assertEq(
+            endpoint.lastReceiveLibraryCall(),
+            abi.encodeWithSignature(
+                "setReceiveLibrary(address,uint32,address,uint256)", address(oft), PEER_EID, blockedLib, 0
+            )
+        );
+    }
+
+    function test_BlockPathway_OnlyUnpauser() public {
+        address[4] memory callers = [pauser, owner, messageOperator, user];
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+            oft.blockPathway(PEER_EID);
+        }
+        assertEq(endpoint.lastSendLibraryCall().length, 0);
+    }
+
+    function test_Constructor_RejectsZeroBlockedLib() public {
+        vm.expectRevert(OFTControls.ZeroBlockedLib.selector);
+        new EtherfiOFTUpgradeable(address(endpoint), address(0));
     }
 }

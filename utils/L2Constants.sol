@@ -66,6 +66,8 @@ contract L2Constants {
     address public DEPLOYMENT_LZ_ENDPOINT;
     address public DEPLOYMENT_SEND_LIB_302;
     address public DEPLOYMENT_RECEIVE_LIB_302;
+    // LayerZero's BlockedMessageLib, a constructor argument of the OFT implementation. Zero when the entry has none.
+    address public DEPLOYMENT_BLOCKED_LIB;
     string  public DEPLOYMENT_RPC_URL;
     // 4-of-4 DVN array (sorted ascending by address — LZ reverts LZ_ULN_Unsorted otherwise)
     address[4] public DEPLOYMENT_DVNS;
@@ -115,6 +117,7 @@ contract L2Constants {
     string constant L1_RPC_URL = "https://mainnet.gateway.tenderly.co";
     uint32 constant L1_EID = 30101;
     address constant L1_ENDPOINT = 0x1a44076050125825900e736c501f859c50fE728c;
+    address constant L1_BLOCKED_LIB = 0x1ccBf0db9C192d969de57E25B3fF09A25bb1D862;
     address constant ETH_ADDRESS = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
     address constant L1_WEETH = 0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee;
     address constant L1_CONTRACT_CONTROLLER = 0x2aCA71020De61bb532008049e1Bd41E451aE8AdC;
@@ -178,6 +181,9 @@ contract L2Constants {
         DEPLOYMENT_LZ_ENDPOINT     = _vm.parseJsonAddress(j, string.concat(b, "L2_ENDPOINT"));
         DEPLOYMENT_SEND_LIB_302    = _vm.parseJsonAddress(j, string.concat(b, "SEND_302"));
         DEPLOYMENT_RECEIVE_LIB_302 = _vm.parseJsonAddress(j, string.concat(b, "RECEIVE_302"));
+        if (_vm.keyExistsJson(j, string.concat(b, "BLOCKED_LIB"))) {
+            DEPLOYMENT_BLOCKED_LIB = _vm.parseJsonAddress(j, string.concat(b, "BLOCKED_LIB"));
+        }
         // RPC: the registry carries a public endpoint for most chains. Chains whose RPC needs an
         // API key carry RPC_ENV instead, so the secret stays in .env and out of git.
         if (_vm.keyExistsJson(j, string.concat(b, "RPC_URL"))) {

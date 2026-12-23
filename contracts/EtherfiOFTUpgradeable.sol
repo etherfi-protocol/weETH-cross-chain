@@ -26,8 +26,9 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
     /**
      * @dev Constructor for MintableOFT
      * @param endpoint The layer zero endpoint address
+     * @param blockedLib LayerZero's BlockedMessageLib on this chain, used by `blockPathway`
      */
-    constructor(address endpoint) OFTUpgradeable(endpoint) {
+    constructor(address endpoint, address blockedLib) OFTUpgradeable(endpoint) OFTControls(blockedLib) {
         _disableInitializers();
     }
 

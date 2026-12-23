@@ -32,6 +32,7 @@ abstract contract OFTControlsL2Base is Test {
     address blacklister = makeAddr("blacklister");
     address whitelister = makeAddr("whitelister");
     address escrow = makeAddr("escrow");
+    address blockedLib = makeAddr("blockedLib");
     address user = makeAddr("user");
     address user2 = makeAddr("user2");
     bytes32 peer = bytes32(uint256(uint160(makeAddr("peer"))));
@@ -39,7 +40,7 @@ abstract contract OFTControlsL2Base is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         endpoint = new OFTEndpointMock(30184);
-        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint));
+        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint), blockedLib);
         oft = EtherfiOFTUpgradeable(address(new ERC1967Proxy(
             address(impl),
             abi.encodeCall(EtherfiOFTUpgradeable.initialize, ("Wrapped eETH", "weETH", owner))

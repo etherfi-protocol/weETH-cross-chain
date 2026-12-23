@@ -148,6 +148,12 @@ contract UpgradeBatch is Script, GnosisHelpers {
         require(ok, "implementation has no endpoint()");
         (bool ok2, bytes memory ret2) = target.oft.staticcall(abi.encodeWithSignature("endpoint()"));
         require(ok2 && keccak256(ret) == keccak256(ret2), "implementation endpoint differs from the live OFT");
+
+        // blockPathway switches lanes to this library, so it must be the one the endpoint created and registered
+        (ok, ret) = target.impl.staticcall(abi.encodeWithSignature("BLOCKED_LIB()"));
+        require(ok, "implementation has no BLOCKED_LIB()");
+        (ok2, ret2) = abi.decode(ret2, (address)).staticcall(abi.encodeWithSignature("blockedLibrary()"));
+        require(ok2 && keccak256(ret) == keccak256(ret2), "implementation BLOCKED_LIB is not the endpoint's blockedLibrary");
     }
 
     // ---------------------------------------------------------------------------------------------

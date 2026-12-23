@@ -51,6 +51,7 @@ contract OFTControlsAdapterTest is Test {
     address messageOperator = makeAddr("messageOperator");
     address blacklister = makeAddr("blacklister");
     address escrow = makeAddr("escrow");
+    address blockedLib = makeAddr("blockedLib");
     address user = makeAddr("user");
     address user2 = makeAddr("user2");
     bytes32 peer = bytes32(uint256(uint160(makeAddr("peer"))));
@@ -59,7 +60,7 @@ contract OFTControlsAdapterTest is Test {
         vm.warp(1_800_000_000);
         endpoint = new OFTEndpointMock(30101);
         weETH = new TestWeETH();
-        impl = new EtherfiOFTAdapterUpgradeable(address(weETH), address(endpoint));
+        impl = new EtherfiOFTAdapterUpgradeable(address(weETH), address(endpoint), blockedLib);
         adapter = _deployWithoutAggregate();
         proxyAdmin = ProxyAdmin(address(uint160(uint256(vm.load(address(adapter), ERC1967Utils.ADMIN_SLOT)))));
         // same path as the upgrade batch: ProxyAdmin.upgradeAndCall sets the aggregate cap atomically
@@ -387,5 +388,37 @@ contract OFTControlsAdapterTest is Test {
             adapter.revokePauser(pauser);
         }
         assertTrue(adapter.hasRole(adapter.PAUSER_ROLE(), pauser));
+    }
+
+    function test_BlockPathway_SetsBlockedLibAsTheOApp() public {
+        assertEq(adapter.BLOCKED_LIB(), blockedLib);
+        vm.prank(unpauser);
+        adapter.blockPathway(PEER_EID);
+        assertEq(
+            endpoint.lastSendLibraryCall(),
+            abi.encodeWithSignature("setSendLibrary(address,uint32,address)", address(adapter), PEER_EID, blockedLib)
+        );
+        assertEq(
+            endpoint.lastReceiveLibraryCall(),
+            abi.encodeWithSignature(
+                "setReceiveLibrary(address,uint32,address,uint256)", address(adapter), PEER_EID, blockedLib, 0
+            )
+        );
+    }
+
+    function test_BlockPathway_OnlyUnpauser() public {
+        bytes32 role = adapter.UNPAUSER_ROLE();
+        address[4] memory callers = [pauser, owner, messageOperator, user];
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, callers[i], role));
+            adapter.blockPathway(PEER_EID);
+        }
+        assertEq(endpoint.lastSendLibraryCall().length, 0);
+    }
+
+    function test_Constructor_RejectsZeroBlockedLib() public {
+        vm.expectRevert(OFTControls.ZeroBlockedLib.selector);
+        new EtherfiOFTAdapterUpgradeable(address(weETH), address(endpoint), address(0));
     }
 }

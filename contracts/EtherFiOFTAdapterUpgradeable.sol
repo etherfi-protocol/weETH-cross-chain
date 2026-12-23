@@ -29,8 +29,12 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
      * @dev Constructor for EtherfiOFTAdapterUpgradeable
      * @param _token The address of the already deployed weETH token 
      * @param _lzEndpoint The LZ endpoint address
+     * @param _blockedLib LayerZero's BlockedMessageLib on this chain, used by `blockPathway`
      */
-    constructor(address _token, address _lzEndpoint) OFTAdapterUpgradeable(_token, _lzEndpoint) {
+    constructor(address _token, address _lzEndpoint, address _blockedLib)
+        OFTAdapterUpgradeable(_token, _lzEndpoint)
+        OFTControls(_blockedLib)
+    {
         _disableInitializers();
     }
 

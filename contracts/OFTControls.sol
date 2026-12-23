@@ -27,8 +27,19 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
         MESSAGE_OPERATOR
     }
 
+    /// @notice LayerZero's BlockedMessageLib on this chain, the library `blockPathway` switches a lane to. It is
+    /// fixed in the implementation so a caller cannot pick a registered library that still verifies messages.
+    address public immutable BLOCKED_LIB;
+
     error CreditRedirectNotSet();
+    error ZeroBlockedLib();
     error NotPauser(address account);
+
+    /// @dev Address 0 is the endpoint's DEFAULT_LIB: switching to it would restore the default library, not block.
+    constructor(address _blockedLib) {
+        if (_blockedLib == address(0)) revert ZeroBlockedLib();
+        BLOCKED_LIB = _blockedLib;
+    }
 
     /// @dev Reverts unless the caller holds `role` in the concrete contract's role system.
     function _checkControlRole(ControlRole role) internal view virtual;
@@ -37,6 +48,17 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
     function setLanePaused(uint32 eid, bool paused) external {
         _checkControlRole(paused ? ControlRole.PAUSER : ControlRole.UNPAUSER);
         _setLanePaused(eid, paused);
+    }
+
+    /// @notice Switches the lane's send and receive library to BLOCKED_LIB, so nothing new is sent or verified
+    /// on it. The UNPAUSER holds this because the LayerZero delegate is the owner timelock. There is no grace
+    /// period, so the old receive library stops verifying at once. A packet verified before the switch can
+    /// still execute; pause the lane to hold it. Only the delegate can set the libraries back. Reverts with
+    /// LZ_SameValue when either side already uses BLOCKED_LIB.
+    function blockPathway(uint32 eid) external {
+        _checkControlRole(ControlRole.UNPAUSER);
+        endpoint.setSendLibrary(address(this), eid, BLOCKED_LIB);
+        endpoint.setReceiveLibrary(address(this), eid, BLOCKED_LIB, 0);
     }
 
     /// @notice Blacklist or Whitelist mode needs credit redirect set first, so a blocked recipient's credit
