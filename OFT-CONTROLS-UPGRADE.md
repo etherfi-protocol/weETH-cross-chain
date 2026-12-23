@@ -15,6 +15,8 @@ each one on separately.
 | Per-lane rate limits | Exist today. Unchanged. | Owner | `PairwiseRateLimiter` (unchanged) |
 | Aggregate inbound cap (adapter only) | One inbound limit shared by every lane, checked next to the lane's own limit. Stored in `PairwiseRateLimiter` under key `AGGREGATE_INBOUND_EID` (0, which is no LayerZero endpoint id). | Owner, with `setInboundRateLimits` | `PairwiseRateLimiter` (unchanged), plus one call in `_credit` |
 | Message operator calls | `skip`, `clear`, `nilify` and `burn` call the endpoint as the OApp, so a stuck or bad packet can be handled without the timelock. | `MESSAGE_OPERATOR` | Custom, in `OFTControls` |
+| Revoke a pauser (`revokePauser`) | Removes `PAUSER` from one address. It cannot grant anything or touch another role, and it reverts with `NotPauser` when the address holds no `PAUSER`. | `UNPAUSER` | Custom, one function per role system |
+| Block a pathway (`blockPathway`) | The OApp sets its own send and receive library for one lane to LayerZero's `BlockedMessageLib`, with no grace period. Nothing new is sent or verified on that lane. There is no unblock function. | `UNPAUSER` blocks. Only the LayerZero delegate (the owner timelock) sets the libraries back. | Custom, in `OFTControls` |
 
 The adapter sets the aggregate inbound cap in the upgrade transaction itself, through
 `ProxyAdmin.upgradeAndCall` and `initializeAggregateInboundLimit` (`reinitializer(3)`, callable only by
@@ -32,11 +34,14 @@ lane limits sum to 37,110), so the cap binds nothing until the owner lowers it.
 
 Role ids on the L2 token (Solady `EnumerableRoles`): `MINTER` 1, `PAUSER` 2 and `UNPAUSER` 3 exist
 today. New: `BLACKLISTER` 4, `WHITELISTER` 5, `MESSAGE_OPERATOR` 6. The adapter uses OpenZeppelin
-`AccessControl` roles named `keccak256("<NAME>_ROLE")` for the same names. Only the owner grants and
-revokes roles on both contracts, as today.
+`AccessControl` roles named `keccak256("<NAME>_ROLE")` for the same names. Only the owner grants
+roles on both contracts, as today. The owner revokes any role; `UNPAUSER` can also revoke `PAUSER`
+with `revokePauser`, and nothing else.
 
 `registry/oft-controls.json` holds the assignment below. I read the current holders on-chain on
-2026-10-23.
+2026-10-23 and read `UNPAUSER`, `PAUSER`, the owner and the LayerZero delegate again on 2026-12-23
+(`roleHolders` on the Solady chains, `hasRole` on the OpenZeppelin chains and Ethereum). Nothing
+changed.
 
 | Role | Holder after the upgrade | Today on-chain |
 |------|--------------------------|----------------|
@@ -60,19 +65,30 @@ Governance on-chain:
 On the L2s the ProxyAdmin and the OFT share a timelock, so the upgrade and the role grants go in one
 batch. Ethereum needs two batches because its timelocks differ.
 
+### What `UNPAUSER` can do after the upgrade
+
+`UNPAUSER` holds the controls that need to act faster than the owner timelock but that a stolen key
+should not be able to turn against users:
+
+- Unpause the bridge and unpause a lane (as before).
+- Revoke `PAUSER` from a lost or misbehaving key (`revokePauser`). Before this, removing a pauser
+  took the owner timelock: 48 hours on Ethereum, 72 hours on the L2s.
+- Block a pathway (`blockPathway`). The LayerZero delegate on every chain is the OFT owner
+  timelock, so before this a library switch also took 48 or 72 hours. Unblocking still does: there
+  is no unblock function, and only the delegate can set the send and receive libraries back.
+
+After the upgrade `UNPAUSER` is the canonical Controller Safe `0x7a00657a45420044bc526B90Ad667aFfaee0A868`
+on every L2 and the operating Safe `0x2aCA71020De61bb532008049e1Bd41E451aE8AdC` on Ethereum. On the
+six legacy-Safe chains the legacy Safe loses `UNPAUSER` with the move to Solady roles.
+
 ## Not included
 
 - A timed guardian pause (`pauseBridgeUntil`). The plain pause with a separate `UNPAUSER` covers it.
 - `recoverFunds`. A blacklisted holder's tokens stay frozen until the address is cleared.
 - A guardian that can only lower rate limits. The owner changes limits.
-- A guardian switch to LayerZero's `BlockedMessageLib`. It is a runbook step for the LayerZero
-  delegate. On weETH the delegate is the OFT owner timelock, so the switch takes that timelock's
-  delay.
 - A bridge fee.
-- A fast `PAUSER` revoke by a guardian. Solady `EnumerableRoles` has no role-admin mechanism: its
-  only extension point is the `_authorizeSetRole` hook, which needs custom authorization code. The
-  adapter overrides `grantRole` and `revokeRole` to owner-only, so OpenZeppelin's `_setRoleAdmin`
-  would not apply either. Revoking a `PAUSER` stays an owner action through the timelock.
+- An unblock for `blockPathway`. Restoring a lane's libraries stays with the LayerZero delegate,
+  the owner timelock.
 
 ## What does not change
 
@@ -109,6 +125,14 @@ Custom code, and why:
   `PauseBaseUpgradeable` collides with `PauseByIDBaseUpgradeable` the same way.
 - Message operator calls (about 20 lines). LayerZero's `OAppMessagingChannelBaseUpgradeable` needs
   the newer LayerZero OApp base, which these proxies do not run.
+- `blockPathway` (3 lines) and the `BLOCKED_LIB` immutable. LayerZero has no module for an OApp to
+  block its own lane. `BLOCKED_LIB` is a constructor argument, not a caller argument, because a
+  registered library other than `BlockedMessageLib` could still verify messages under weaker
+  settings. The constructor rejects address 0, which the endpoint reads as "use the default
+  library".
+- `revokePauser` (2 lines per contract). Solady `EnumerableRoles` has no role-admin mechanism and the
+  adapter's `grantRole` and `revokeRole` are owner-only, so each contract gets one function that can
+  only remove `PAUSER`.
 - Aggregate inbound cap (one check plus a 7-line reinitializer). LayerZero's
   `RateLimiterBaseUpgradeable` cannot be inherited next to `PairwiseRateLimiter`: both declare
   structs named `RateLimit` and `RateLimitConfig`. Reusing `PairwiseRateLimiter` keeps it unchanged.
@@ -116,8 +140,8 @@ Custom code, and why:
 - A transfer checks the sender and the recipient. It does not check a blocked spender, which can
   only move tokens whose owner approved it.
 
-Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 22,615 (1,961 to spare)
-and the adapter 21,171 (3,405 to spare).
+Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 23,161 (1,415 to spare)
+and the adapter 21,666 (2,910 to spare).
 
 OpenZeppelin moves from 5.0.1 and 5.0.2 to 5.3.0. The bump changes the bytecode of every contract
 this repo rebuilds, so rebuilding a contract this PR does not upgrade no longer reproduces its
@@ -141,14 +165,26 @@ deployed bytecode.
 - `MESSAGE_OPERATOR` can drop a verified packet with `clear` or `burn`. The tokens of a dropped
   inbound packet are never credited on this chain, and on the source chain they stay burned or
   locked. Grant it to a Safe.
+- `blockPathway` stops new packets, not ones already verified. A packet verified before the block
+  can still execute. Pause the lane (or the bridge) as well to hold those; they deliver after the
+  unpause. Outbound, `quoteSend` and `send` revert on the blocked lane.
+- `blockPathway` reverts with LayerZero's `LZ_SameValue` when the lane's send or receive library is
+  already `BLOCKED_LIB`, including a lane the delegate blocked on one side only.
+- Unblocking takes the delegate's timelock: 48 hours on Ethereum, 72 hours on the L2s. The batch
+  calls `endpoint.setSendLibrary` and `endpoint.setReceiveLibrary` with the lane's previous
+  libraries (grace period 0).
+- A revoked pauser keeps every other role it holds. The owner grants `PAUSER` again through the
+  timelock.
 
 ## Scripts
 
 All three read the chain from `registry/chains.json` through `TARGET_CHAIN`.
 
 1. `scripts/oft-controls/DeployImpl.s.sol` deploys the implementation through the CREATE3
-   factory, so it lands at the same address on every chain. It reads the endpoint from the
-   registry, checks the immutables, and skips a chain that already has it.
+   factory, so it lands at the same address on every chain. It reads the endpoint and
+   `BLOCKED_LIB` from the registry, checks the immutables, and skips a chain that already has it.
+   It fails unless `BLOCKED_LIB` equals the endpoint's own `blockedLibrary()`, the
+   `BlockedMessageLib` the endpoint deployed and registered in its constructor.
 
    ```bash
    TARGET_CHAIN=base forge script scripts/oft-controls/DeployImpl.s.sol --rpc-url <rpc> --broadcast
@@ -165,7 +201,8 @@ All three read the chain from `registry/chains.json` through `TARGET_CHAIN`.
    - The timelocks are the live owners of the ProxyAdmin and the OFT. The proposer and executor
      are the first addresses in the policy that hold those roles on the timelock.
    - It refuses to run if the registry ProxyAdmin is not the proxy's admin, the implementation
-     has the wrong endpoint, or the proxy already runs this implementation.
+     has the wrong endpoint, its `BLOCKED_LIB` is not the endpoint's `blockedLibrary()`, or the
+     proxy already runs this implementation.
    - It grants a role only when the holder does not hold it, so no call is a no-op that could
      revert at execution. A policy minter that does not hold `MINTER` today is skipped.
    - An empty address in the policy skips that role and prints why.
@@ -191,7 +228,7 @@ All three read the chain from `registry/chains.json` through `TARGET_CHAIN`.
 
 ## Test
 
-Unit tests, 57 tests, no network. They include `OFTControlsAttacks.t.sol`, which tries to abuse
+Unit tests, 69 tests, no network. They include `OFTControlsAttacks.t.sol`, which tries to abuse
 each control:
 
 ```bash
@@ -206,7 +243,10 @@ a nonzero inbound limit delivers (20 lanes on Ethereum, 75 across the 14 chains)
 a peer but no limit reverts. Then they check that `quoteSend`, `send` and `lzReceive` work through the
 real endpoint, the policy holders can use each control, two lanes together trip a lowered aggregate
 cap on Ethereum, and the message operator calls act on packets verified on the live endpoint by the
-live receive library.
+live receive library. Last, `UNPAUSER` revokes the policy pauser (which then cannot pause the bridge or
+a lane, while every other role stays) and blocks the test lane: the old receive library can no longer
+verify, `quoteSend` and `send` revert on that lane, a packet verified before the block still executes
+unless the lane is paused, another lane still sends and receives, and the delegate restores the lane.
 Each test reads `WEETH_RPC_<chain>` when set and the registry RPC otherwise. Run them one at a time:
 
 ```bash
@@ -214,6 +254,30 @@ forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test 'test_For
 forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test hyperEVM --disable-block-gas-limit
 forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test monad --network monad
 ```
+
+The before and after reads include `getAmountCanBeSent` and `getAmountCanBeReceived` on the test lane.
+When a live transfer on that lane is still in flight at the fork block, its limit refills across the
+timelock wait and the read changes. That happened on OP on 2026-12-23; the test passed at block
+161200000 (`WEETH_FORK_BLOCK_op`, with an archive RPC in `WEETH_RPC_op`).
+
+## BlockedMessageLib per chain
+
+`registry/chains.json` holds `BLOCKED_LIB` for each live chain, taken from LayerZero's deployment
+metadata (`blockedMessageLib`). On 2026-12-23 I checked each one read-only on the chain: the endpoint
+reports it as registered (`isRegisteredLibrary`), it is the endpoint's own `blockedLibrary()`,
+`version()` returns `(2^64-1, 255, 2)` and `messageLibType()` returns 2 (send and receive), which is
+LayerZero's `BlockedMessageLib`. The runtime code hash matches across chains in two groups, one per
+endpoint build.
+
+| Chains | `BLOCKED_LIB` | Code hash (prefix) |
+|--------|---------------|--------------------|
+| Ethereum, Base, OP, BNB, Linea, Avalanche | `0x1ccBf0db9C192d969de57E25B3fF09A25bb1D862` | `0x90084c8f` |
+| Unichain, Plasma, Stable, Monad, Robinhood, Arc | `0xC1cE56B2099cA68720592583C7984CAb4B6d7E7a` | `0xd969399a` |
+| HyperEVM | `0xf540D892BC671f08E0B1c5B61185c53c2211e8f7` | `0xd969399a` |
+| Ink | `0x796862C4849662BfC30FE7559780923D519d3192` | `0xd969399a` |
+
+`tools/resolve-chain.mjs` writes `BLOCKED_LIB` for a new chain, and the new-chain deploy scripts pass
+it to the implementation constructor.
 
 ## Rollout
 
