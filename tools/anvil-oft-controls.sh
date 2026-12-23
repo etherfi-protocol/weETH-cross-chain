@@ -6,7 +6,8 @@
 #      proposer and executor, waiting out the real delays
 #   3. check that every read from before the upgrade is unchanged
 #   4. send real cross-chain messages both ways, relaying each packet through the destination endpoint
-#   5. use the new controls on the upgraded contracts: fee, lane pause, guardian pause, blacklist, recovery
+#   5. use the new controls on the upgraded contracts: global pause, lane pause, blacklist and credit redirect,
+#      message operator, aggregate inbound cap
 #
 # Needs anvil, cast, forge and jq. Run from anywhere:  tools/anvil-oft-controls.sh
 # Forks Ethereum and Base from the public Tenderly gateways. Anvil asks the node for state at the fork block
@@ -23,8 +24,7 @@ BASE="http://127.0.0.1:8546"
 DEPLOYER="0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
 USER="0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 RECIPIENT="0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
-GUARDIAN="0x90F79bf6EB2c4f870365E785982E1f101E93b906"
-FEE_DEPOSIT="0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
+OPERATOR="0x90F79bf6EB2c4f870365E785982E1f101E93b906"
 ESCROW="0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc"
 ETH_EID=30101
 BASE_EID=30184
@@ -229,24 +229,14 @@ features() {
   eth_blacklister="$(jq -r '.chains.ethereum.blacklister' registry/oft-controls.json)"
   local packet before after
 
-  log "9a. fees: a per-lane fee on the adapter, a default fee on Base"
-  as_owner "$ETH" "$ETH_OFT" "setFeeDeposit(address)" "$FEE_DEPOSIT"
-  as_owner "$ETH" "$ETH_OFT" "setFeeBps(uint256,uint16,bool)" "$BASE_EID" 100 true
-  as_owner "$BASE" "$BASE_OFT" "setFeeDeposit(address)" "$FEE_DEPOSIT"
-  as_owner "$BASE" "$BASE_OFT" "setDefaultFeeBps(uint16)" 50
-  expect_fails "a fee above the 1% cap" as_owner "$BASE" "$BASE_OFT" "setDefaultFeeBps(uint16)" 101
-  before="$(bal "$BASE" "$BASE_OFT" "$USER")"
-  packet="$(bridge_send "$ETH" "$ETH_OFT" "$ETH_ENDPOINT" "$USER" "$BASE_EID" "$(cast to-wei 2)")"
-  relay "$BASE" "$BASE_ENDPOINT" "$packet"
-  expect_eq "Base receives 2 weETH minus the 1% lane fee" "$(sub_ "$(bal "$BASE" "$BASE_OFT" "$USER")" "$before")" "$(cast to-wei 1.98)"
-  expect_eq "adapter fee deposit holds the 1% fee" "$(bal "$ETH" "$WEETH" "$FEE_DEPOSIT")" "$(cast to-wei 0.02)"
-  before="$(bal "$ETH" "$WEETH" "$USER")"
-  packet="$(bridge_send "$BASE" "$BASE_OFT" "$BASE_ENDPOINT" "$USER" "$ETH_EID" "$(cast to-wei 1)")"
-  relay "$ETH" "$ETH_ENDPOINT" "$packet"
-  expect_eq "Ethereum receives 1 weETH minus the 0.5% fee" "$(sub_ "$(bal "$ETH" "$WEETH" "$USER")" "$before")" "$(cast to-wei 0.995)"
-  expect_eq "Base fee deposit holds the 0.5% fee" "$(bal "$BASE" "$BASE_OFT" "$FEE_DEPOSIT")" "$(cast to-wei 0.005)"
-  as_owner "$ETH" "$ETH_OFT" "setFeeBps(uint256,uint16,bool)" "$BASE_EID" 0 false
-  as_owner "$BASE" "$BASE_OFT" "setDefaultFeeBps(uint16)" 0
+  log "9a. global pause: the pauser stops the bridge and Base native minting, only the unpauser lifts it"
+  as "$BASE" "$PAUSER_EOA" "$BASE_OFT" "pauseBridge()"
+  expect_fails "a send while paused" bridge_send "$BASE" "$BASE_OFT" "$BASE_ENDPOINT" "$USER" "$ETH_EID" "$(cast to-wei 1)"
+  expect_fails "a sync-pool mint while paused" as "$BASE" "$BASE_MINTER" "$BASE_OFT" "mint(address,uint256)" "$USER" 0
+  expect_fails "the pauser unpausing" as "$BASE" "$PAUSER_EOA" "$BASE_OFT" "unpauseBridge()"
+  as "$BASE" "$CANONICAL" "$BASE_OFT" "unpauseBridge()"
+  as "$BASE" "$BASE_MINTER" "$BASE_OFT" "mint(address,uint256)" "$USER" 0
+  ok "a sync-pool mint after the unpause"
 
   log "9b. lane pause: the paused lane stops and an undelivered message survives"
   packet="$(bridge_send "$ETH" "$ETH_OFT" "$ETH_ENDPOINT" "$USER" "$BASE_EID" "$(cast to-wei 1)")"
@@ -261,40 +251,38 @@ features() {
   deliver "$BASE" "$BASE_ENDPOINT" "$PACKET"
   expect_eq "the same message delivers after the unpause" "$(sub_ "$(bal "$BASE" "$BASE_OFT" "$USER")" "$before")" "$(cast to-wei 1)"
 
-  log "9c. guardian pause: stops the bridge and ends by itself"
-  as "$BASE" "$GUARDIAN" "$BASE_OFT" "pauseBridgeUntil()"
-  expect_fails "a send during the guardian pause" bridge_send "$BASE" "$BASE_OFT" "$BASE_ENDPOINT" "$USER" "$ETH_EID" "$(cast to-wei 1)"
-  expect_fails "the guardian using the indefinite pause" as "$BASE" "$GUARDIAN" "$BASE_OFT" "pauseBridge()"
-  cast rpc evm_increaseTime 86401 --rpc-url "$BASE" >/dev/null
-  cast rpc evm_mine --rpc-url "$BASE" >/dev/null
-  packet="$(bridge_send "$BASE" "$BASE_OFT" "$BASE_ENDPOINT" "$USER" "$ETH_EID" "$(cast to-wei 1)")"
-  relay "$ETH" "$ETH_ENDPOINT" "$packet"
-  ok "the bridge works again with nobody unpausing it"
-  expect_fails "the same guardian pausing again inside its cooldown" as "$BASE" "$GUARDIAN" "$BASE_OFT" "pauseBridgeUntil()"
+  log "9c. message operator: clears a verified packet, so its tokens are never minted"
+  as_owner "$BASE" "$BASE_OFT" "setRole(address,uint256,bool)" "$OPERATOR" 6 true
+  before="$(bal "$BASE" "$BASE_OFT" "$USER")"
+  packet="$(bridge_send "$ETH" "$ETH_OFT" "$ETH_ENDPOINT" "$USER" "$BASE_EID" "$(cast to-wei 1)")"
+  relay_verify "$BASE" "$BASE_ENDPOINT" "$packet"
+  IFS='|' read -r origin _ guid message <<<"$PACKET"
+  expect_fails "a stranger clearing the packet" as "$BASE" "$USER" "$BASE_OFT" "clear((uint32,bytes32,uint64),bytes32,bytes)" "$origin" "$guid" "$message"
+  as "$BASE" "$OPERATOR" "$BASE_OFT" "clear((uint32,bytes32,uint64),bytes32,bytes)" "$origin" "$guid" "$message"
+  expect_fails "delivering the cleared packet" deliver "$BASE" "$BASE_ENDPOINT" "$PACKET"
+  expect_eq "the cleared packet minted nothing" "$(bal "$BASE" "$BASE_OFT" "$USER")" "$before"
+  # the adapter locked 1 weETH that Base never minted; count it so the supply check below still balances
+  CLEARED="$(cast to-wei 1)"
 
-  log "9d. blacklist: credit redirect, blocked transfers, blocked bridging, recovery"
+  log "9d. blacklist: credit redirect, blocked transfers, blocked bridging"
   as "$BASE" "$USER" "$BASE_OFT" "transfer(address,uint256)" "$RECIPIENT" "$(cast to-wei 1)"
-  expect_fails "enabling Blacklist mode with no escrow" as_owner "$BASE" "$BASE_OFT" "setAllowlistMode(uint8)" 1
-  as_owner "$BASE" "$BASE_OFT" "setEscrow(address)" "$ESCROW"
+  expect_fails "enabling Blacklist mode with no credit redirect" as_owner "$BASE" "$BASE_OFT" "setAllowlistMode(uint8)" 1
+  as_owner "$BASE" "$BASE_OFT" "setCreditRedirectConfig((address,address))" "($BASE_OFT,$ESCROW)"
   as_owner "$BASE" "$BASE_OFT" "setAllowlistMode(uint8)" 1
   as "$BASE" "$CANONICAL" "$BASE_OFT" "setBlacklisted((address,bool)[])" "[($RECIPIENT,true)]"
   expect_eq "blacklist count on Base" "$(call "$BASE_OFT" "blacklistedCount()(uint256)" --rpc-url "$BASE")" 1
   expect_fails "a blocked holder transferring" as "$BASE" "$RECIPIENT" "$BASE_OFT" "transfer(address,uint256)" "$USER" 1
   expect_fails "sending to a blocked holder" as "$BASE" "$USER" "$BASE_OFT" "transfer(address,uint256)" "$RECIPIENT" 1
   expect_fails "a blocked holder bridging out" bridge_send "$BASE" "$BASE_OFT" "$BASE_ENDPOINT" "$RECIPIENT" "$ETH_EID" "$(cast to-wei 0.5)"
-  expect_fails "a stranger recovering funds" as "$BASE" "$USER" "$BASE_OFT" "recoverFunds(address,address,uint256)" "$RECIPIENT" "$USER" 1
   before="$(bal "$BASE" "$BASE_OFT" "$ESCROW")"
   as "$ETH" "$USER" "$WEETH" "approve(address,uint256)" "$ETH_OFT" "$(cast to-wei 10)"
   packet="$(bridge_send_to "$ETH" "$ETH_OFT" "$ETH_ENDPOINT" "$USER" "$RECIPIENT" "$BASE_EID" "$(cast to-wei 1)")"
   relay "$BASE" "$BASE_ENDPOINT" "$packet"
   expect_eq "bridged tokens for a blocked recipient land in escrow" "$(sub_ "$(bal "$BASE" "$BASE_OFT" "$ESCROW")" "$before")" "$(cast to-wei 1)"
   expect_eq "the blocked recipient did not receive them" "$(bal "$BASE" "$BASE_OFT" "$RECIPIENT")" "$(cast to-wei 1)"
-  as_owner "$BASE" "$BASE_OFT" "recoverFunds(address,address,uint256)" "$RECIPIENT" "$ESCROW" "$(cast to-wei 1)"
-  expect_eq "the owner recovered the blocked holder's tokens" "$(bal "$BASE" "$BASE_OFT" "$RECIPIENT")" 0
-  expect_fails "recovering from a holder who is not blacklisted" as_owner "$BASE" "$BASE_OFT" "recoverFunds(address,address,uint256)" "$USER" "$ESCROW" 1
 
   log "9e. the adapter blocks and redirects the same way"
-  as_owner "$ETH" "$ETH_OFT" "setEscrow(address)" "$ESCROW"
+  as_owner "$ETH" "$ETH_OFT" "setCreditRedirectConfig((address,address))" "($ETH_OFT,$ESCROW)"
   as_owner "$ETH" "$ETH_OFT" "setAllowlistMode(uint8)" 1
   as "$ETH" "$eth_blacklister" "$ETH_OFT" "setBlacklisted((address,bool)[])" "[($RECIPIENT,true)]"
   before="$(bal "$ETH" "$WEETH" "$ESCROW")"
@@ -303,8 +291,20 @@ features() {
   expect_eq "adapter redirects a blocked recipient to escrow" "$(sub_ "$(bal "$ETH" "$WEETH" "$ESCROW")" "$before")" "$(cast to-wei 0.5)"
   expect_eq "unpauser on the adapter is the operating Safe" "$(call "$ETH_OFT" "hasRole(bytes32,address)(bool)" "$(cast keccak UNPAUSER_ROLE)" "$policy_unpauser_eth" --rpc-url "$ETH")" true
 
-  log "9f. supply: Base supply and the adapter's locked weETH moved by the same amount"
-  after="$(sub_ "$(bal "$ETH" "$WEETH" "$ETH_OFT")" "$ETH_LOCKED_BEFORE")"
+  log "9f. aggregate inbound cap: lowered by the owner, it binds every lane together"
+  # earlier receives decay at the full cap's rate, so they are gone by the time the new limit is written
+  as_owner "$ETH" "$ETH_OFT" "setInboundRateLimits((uint32,uint256,uint256)[])" "[(0,$(cast to-wei 0.5),14400)]"
+  echo "  aggregate allowance now: $(cast call "$ETH_OFT" "getAmountCanBeReceived(uint32)(uint256,uint256)" 0 --rpc-url "$ETH" | sed -n 2p | num) wei"
+  as_owner "$ETH" "$ETH_OFT" "setAllowlistMode(uint8)" 0
+  packet="$(bridge_send "$BASE" "$BASE_OFT" "$BASE_ENDPOINT" "$USER" "$ETH_EID" "$(cast to-wei 1)")"
+  relay_verify "$ETH" "$ETH_ENDPOINT" "$packet"
+  expect_fails "delivering 1 weETH past a 0.5 weETH aggregate allowance" deliver "$ETH" "$ETH_ENDPOINT" "$PACKET"
+  as_owner "$ETH" "$ETH_OFT" "setInboundRateLimits((uint32,uint256,uint256)[])" "[(0,$AGGREGATE_CAP,14400)]"
+  deliver "$ETH" "$ETH_ENDPOINT" "$PACKET"
+  ok "the same packet delivers once the cap is raised"
+
+  log "9g. supply: Base supply and the adapter's locked weETH moved by the same amount"
+  after="$(sub_ "$(sub_ "$(bal "$ETH" "$WEETH" "$ETH_OFT")" "$ETH_LOCKED_BEFORE")" "$CLEARED")"
   expect_eq "locked weETH change equals Base supply change" "$after" "$(sub_ "$(call "$BASE_OFT" "totalSupply()(uint256)" --rpc-url "$BASE")" "$BASE_SUPPLY_BEFORE")"
 }
 
@@ -339,7 +339,7 @@ main() {
   log "4. build the timelock batches from live state"
   for pair in "ethereum $ETH $ETH_IMPL" "base $BASE $BASE_IMPL"; do
     read -r name rpc impl <<<"$pair"
-    out="$(TARGET_CHAIN="$name" OFT_CONTROLS_IMPL="$impl" GUARDIAN="$GUARDIAN" \
+    out="$(TARGET_CHAIN="$name" OFT_CONTROLS_IMPL="$impl" \
       forge script scripts/oft-controls/UpgradeBatch.s.sol --rpc-url "$rpc" 2>&1)" || {
       echo "$out" >&2
       exit 1
@@ -378,9 +378,10 @@ main() {
   expect_eq "Base PAUSER (0x9AF1...)" "$(call "$BASE_OFT" "hasRole(address,uint256)(bool)" "$PAUSER_EOA" 2 --rpc-url "$BASE")" true
   expect_eq "Base UNPAUSER (canonical Safe)" "$(call "$BASE_OFT" "hasRole(address,uint256)(bool)" "$CANONICAL" 3 --rpc-url "$BASE")" true
   expect_eq "Base MINTER (native minting pool)" "$(call "$BASE_OFT" "hasRole(address,uint256)(bool)" "$(jq -r '.chains.base.minters[0]' registry/oft-controls.json)" 1 --rpc-url "$BASE")" true
-  expect_eq "Base guardian can pause" "$(call "$BASE_OFT" "hasRole(address,uint256)(bool)" "$GUARDIAN" 6 --rpc-url "$BASE")" true
-  expect_eq "Base pause duration" "$(call "$BASE_OFT" "pauseUntilDuration()(uint256)" --rpc-url "$BASE")" 86400
-  expect_eq "adapter guardian can pause" "$(call "$ETH_OFT" "hasRole(bytes32,address)(bool)" "$(cast keccak PAUSER_UNTIL_ROLE)" "$GUARDIAN" --rpc-url "$ETH")" true
+  BASE_MINTER="$(jq -r '.chains.base.minters[0]' registry/oft-controls.json)"
+  AGGREGATE_CAP="$(cast call "$ETH_OFT" "inboundRateLimits(uint32)(uint256,uint256,uint256,uint256)" 0 --rpc-url "$ETH" | sed -n 3p | num)"
+  if [ "$AGGREGATE_CAP" != "0" ]; then ok "adapter aggregate inbound cap set in the upgrade: $AGGREGATE_CAP wei"; else bad "adapter aggregate inbound cap is 0"; fi
+  expect_eq "Base allowlist mode is Open" "$(call "$BASE_OFT" "allowlistMode()(uint8)" --rpc-url "$BASE")" 0
 
   log "8. real cross-chain messages, Ethereum to Base and back"
   fund "$ETH" "$USER"
