@@ -217,6 +217,69 @@ contract OFTControlsAdapterTest is Test {
         );
     }
 
+    function test_Aggregate_InitializerRefusesEmptyValues() public {
+        EtherfiOFTAdapterUpgradeable fresh = _deployWithoutAggregate();
+        ProxyAdmin freshAdmin = ProxyAdmin(address(uint160(uint256(vm.load(address(fresh), ERC1967Utils.ADMIN_SLOT)))));
+        vm.startPrank(owner);
+        vm.expectRevert(EtherfiOFTAdapterUpgradeable.EmptyAggregateInboundLimit.selector);
+        freshAdmin.upgradeAndCall(
+            ITransparentUpgradeableProxy(address(fresh)),
+            address(impl),
+            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initializeAggregateInboundLimit, (0, WINDOW))
+        );
+        vm.expectRevert(EtherfiOFTAdapterUpgradeable.EmptyAggregateInboundLimit.selector);
+        freshAdmin.upgradeAndCall(
+            ITransparentUpgradeableProxy(address(fresh)),
+            address(impl),
+            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initializeAggregateInboundLimit, (AGGREGATE_LIMIT, 0))
+        );
+        vm.stopPrank();
+    }
+
+    function _key0() internal view returns (bytes32 inbound, bytes32 outbound) {
+        uint32 key = adapter.AGGREGATE_INBOUND_EID();
+        (uint256 a, uint256 b, uint256 c, uint256 d) = adapter.inboundRateLimits(key);
+        inbound = keccak256(abi.encode(a, b, c, d));
+        (a, b, c, d) = adapter.outboundRateLimits(key);
+        outbound = keccak256(abi.encode(a, b, c, d));
+    }
+
+    function test_Aggregate_LaneSettersNeverTouchKeyZero() public {
+        (bytes32 inBefore, bytes32 outBefore) = _key0();
+        PairwiseRateLimiter.RateLimitConfig[] memory limits = new PairwiseRateLimiter.RateLimitConfig[](2);
+        limits[0] = PairwiseRateLimiter.RateLimitConfig(PEER_EID, 7 ether, 1 hours);
+        limits[1] = PairwiseRateLimiter.RateLimitConfig(30999, 7 ether, 1 hours);
+        vm.startPrank(owner);
+        adapter.setInboundRateLimits(limits);
+        adapter.setOutboundRateLimits(limits);
+        vm.stopPrank();
+        (bytes32 inAfter, bytes32 outAfter) = _key0();
+        assertEq(inAfter, inBefore, "lane setter changed the aggregate inbound bucket");
+        assertEq(outAfter, outBefore, "lane setter changed outbound key 0");
+    }
+
+    function test_Aggregate_OutboundKeyZeroIsNeverConsulted() public {
+        // outbound key 0 has no limit, which would block any amount if something checked it
+        (,, uint256 outboundKeyZeroLimit, ) = adapter.outboundRateLimits(adapter.AGGREGATE_INBOUND_EID());
+        assertEq(outboundKeyZeroLimit, 0);
+        (bytes32 inBefore, bytes32 outBefore) = _key0();
+        _send(user, 10 ether, 10 ether);
+        (bytes32 inAfter, bytes32 outAfter) = _key0();
+        assertEq(inAfter, inBefore, "a send touched the aggregate inbound bucket");
+        assertEq(outAfter, outBefore, "a send touched outbound key 0");
+    }
+
+    function test_Aggregate_LaneCheckOnlyMovesItsOwnLaneAndTheAggregate() public {
+        uint32 key = adapter.AGGREGATE_INBOUND_EID();
+        _receiveFrom(PEER_EID, user2, 3 ether);
+        (uint256 laneInFlight, ) = adapter.getAmountCanBeReceived(PEER_EID);
+        (uint256 otherInFlight, ) = adapter.getAmountCanBeReceived(PEER2_EID);
+        (uint256 aggregateInFlight, ) = adapter.getAmountCanBeReceived(key);
+        assertEq(laneInFlight, 3 ether);
+        assertEq(otherInFlight, 0);
+        assertEq(aggregateInFlight, 3 ether);
+    }
+
     // ---------------------------------------------------------------------------------------------
     // allowlist, roles and pauses
     // ---------------------------------------------------------------------------------------------

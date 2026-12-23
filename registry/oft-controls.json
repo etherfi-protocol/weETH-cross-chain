@@ -17,6 +17,7 @@
       "unpauser": "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC",
       "blacklister": "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC",
       "whitelister": "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC",
+      "aggregateInboundLimit": "37320000000000000000000",
       "aggregateInboundWindow": 14400,
       "minters": []
     },

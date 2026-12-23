@@ -15,10 +15,15 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
     bytes32 public constant WHITELISTER_ROLE = keccak256("WHITELISTER_ROLE");
     bytes32 public constant MESSAGE_OPERATOR_ROLE = keccak256("MESSAGE_OPERATOR_ROLE");
 
-    /// @notice Inbound rate-limit key for the cap shared by every lane. No LayerZero endpoint id is 0.
+    /**
+     * @notice PairwiseRateLimiter key that holds the inbound cap shared by every lane (F10). No LayerZero endpoint
+     * id is 0, so no lane's own limit uses this key. `_credit` checks it after the lane's own inbound limit, and
+     * nothing checks the outbound entry under this key. The owner changes it with `setInboundRateLimits`.
+     */
     uint32 public constant AGGREGATE_INBOUND_EID = 0;
 
     error NotProxyAdmin();
+    error EmptyAggregateInboundLimit();
 
     /**
      * @dev Constructor for EtherfiOFTAdapterUpgradeable
@@ -48,6 +53,7 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
      */
     function initializeAggregateInboundLimit(uint256 _limit, uint256 _window) external reinitializer(3) {
         if (msg.sender != ERC1967Utils.getAdmin()) revert NotProxyAdmin();
+        if (_limit == 0 || _window == 0) revert EmptyAggregateInboundLimit();
         RateLimitConfig[] memory configs = new RateLimitConfig[](1);
         configs[0] = RateLimitConfig(AGGREGATE_INBOUND_EID, _limit, _window);
         _setInboundRateLimits(configs);

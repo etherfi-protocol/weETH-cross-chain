@@ -38,9 +38,10 @@ interface ILaneLimits {
  * - the timelocks are the live owners of the ProxyAdmin and of the OFT,
  * - the proposer is the first address in registry/oft-controls.json that holds PROPOSER_ROLE on that timelock,
  * - a role is granted only when the holder does not hold it now, so no call is a no-op,
- * - on Ethereum the aggregate inbound cap is derived from the adapter's live per-lane inbound caps, so it binds
- *   nothing until the owner lowers it. It is set inside upgradeAndCall because an unset cap (limit 0) would stop
- *   every inbound transfer, and the ProxyAdmin owner (10-day timelock) is not the adapter owner (48 h timelock).
+ * - on Ethereum the aggregate inbound cap comes from the policy (the script fails if it is missing, empty or 0)
+ *   and is compared with the adapter's live per-lane inbound caps. It is set inside upgradeAndCall because an
+ *   unset cap (limit 0) would stop every inbound transfer, and the ProxyAdmin owner (10-day timelock) is not the
+ *   adapter owner (48 h timelock).
  *
  * Needs the implementation from DeployImpl.s.sol:
  *   TARGET_CHAIN=base OFT_CONTROLS_IMPL=0x... forge script scripts/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>
@@ -173,10 +174,19 @@ contract UpgradeBatch is Script, GnosisHelpers {
         _grant(_holder("messageOperator"), MESSAGE_OPERATOR, keccak256("MESSAGE_OPERATOR_ROLE"), "MESSAGE_OPERATOR");
     }
 
-    /// @dev Cap that binds nothing under today's lane caps: at least their sum, and refilling at least as fast as
-    /// all lanes together over the policy window. Reads every peer in registry/chains.json from the live adapter.
+    /// @dev The aggregate cap comes from the policy and must be set: an unset cap is a limit of 0 and would stop
+    /// every inbound transfer. The script also prints the cap that would bind nothing under today's lane caps (at
+    /// least their sum, refilling at least as fast as all lanes together), read from the live adapter for every
+    /// registry lane, and says whether the policy value is below it.
     function _aggregateInboundInit() internal view returns (bytes memory) {
+        string memory limitKey = ".chains.ethereum.aggregateInboundLimit";
+        require(vm.keyExistsJson(policy, limitKey), "registry/oft-controls.json: aggregateInboundLimit is missing");
+        string memory limitText = vm.parseJsonString(policy, limitKey);
+        require(bytes(limitText).length != 0, "registry/oft-controls.json: aggregateInboundLimit is empty");
+        uint256 cap = vm.parseUint(limitText);
         uint256 window = vm.parseJsonUint(policy, ".chains.ethereum.aggregateInboundWindow");
+        require(cap != 0 && window != 0, "registry/oft-controls.json: aggregate inbound limit or window is 0");
+
         string memory chains = vm.readFile("registry/chains.json");
         string[] memory names = vm.parseJsonKeys(chains, "$");
         uint256 sumLimits;
@@ -190,11 +200,12 @@ contract UpgradeBatch is Script, GnosisHelpers {
             uint256 w = laneWindow == 0 ? 1 : laneWindow;
             sumRefill += (limit * window + w - 1) / w;
         }
-        uint256 cap = sumLimits > sumRefill ? sumLimits : sumRefill;
-        require(cap != 0, "no live inbound caps on the adapter: refusing to set an aggregate cap of 0");
-        console.log("aggregate inbound cap (wei)", cap);
+        uint256 nonBinding = sumLimits > sumRefill ? sumLimits : sumRefill;
+        console.log("aggregate inbound cap from policy (wei)", cap);
         console.log("  window (s)", window);
-        console.log("  sum of lane caps (wei)", sumLimits);
+        console.log("  sum of live lane caps (wei)", sumLimits);
+        console.log("  cap that binds nothing today (wei)", nonBinding);
+        if (cap < nonBinding) console.log("  NOTE: the policy cap is below that, so it can bind under today's lane caps");
         return abi.encodeWithSignature("initializeAggregateInboundLimit(uint256,uint256)", cap, window);
     }
 
