@@ -342,4 +342,50 @@ contract OFTControlsAdapterTest is Test {
         adapter.skip(PEER_EID, peer, 1);
         assertEq(endpoint.lastChannelCall(), abi.encodeCall(OFTEndpointMock.skip, (address(adapter), PEER_EID, peer, 1)));
     }
+
+    function test_RevokePauser_RemovesPauserOnly() public {
+        bytes32 pauserRole = adapter.PAUSER_ROLE();
+        address other = makeAddr("otherPauser");
+        vm.startPrank(owner);
+        adapter.grantRole(pauserRole, other);
+        adapter.grantRole(adapter.BLACKLISTER_ROLE(), pauser);
+        vm.stopPrank();
+
+        vm.prank(unpauser);
+        vm.expectEmit(address(adapter));
+        emit IAccessControl.RoleRevoked(pauserRole, pauser, unpauser);
+        adapter.revokePauser(pauser);
+
+        assertFalse(adapter.hasRole(pauserRole, pauser), "pauser kept PAUSER");
+        assertTrue(adapter.hasRole(adapter.BLACKLISTER_ROLE(), pauser), "other role of the revoked account");
+        assertTrue(adapter.hasRole(pauserRole, other), "other pauser");
+        assertTrue(adapter.hasRole(adapter.UNPAUSER_ROLE(), unpauser), "unpauser");
+        assertTrue(adapter.hasRole(adapter.BLACKLISTER_ROLE(), blacklister), "blacklister");
+        assertTrue(adapter.hasRole(adapter.MESSAGE_OPERATOR_ROLE(), messageOperator), "message operator");
+        assertTrue(adapter.hasRole(adapter.DEFAULT_ADMIN_ROLE(), owner), "admin");
+
+        vm.startPrank(pauser);
+        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, pauser, pauserRole));
+        adapter.pauseBridge();
+        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, pauser, pauserRole));
+        adapter.setLanePaused(PEER_EID, true);
+        vm.stopPrank();
+    }
+
+    function test_RevokePauser_NonPauserReverts() public {
+        vm.prank(unpauser);
+        vm.expectRevert(abi.encodeWithSelector(OFTControls.NotPauser.selector, user));
+        adapter.revokePauser(user);
+    }
+
+    function test_RevokePauser_OnlyUnpauser() public {
+        bytes32 role = adapter.UNPAUSER_ROLE();
+        address[4] memory callers = [pauser, owner, blacklister, user];
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, callers[i], role));
+            adapter.revokePauser(pauser);
+        }
+        assertTrue(adapter.hasRole(adapter.PAUSER_ROLE(), pauser));
+    }
 }

@@ -28,6 +28,7 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
     }
 
     error CreditRedirectNotSet();
+    error NotPauser(address account);
 
     /// @dev Reverts unless the caller holds `role` in the concrete contract's role system.
     function _checkControlRole(ControlRole role) internal view virtual;

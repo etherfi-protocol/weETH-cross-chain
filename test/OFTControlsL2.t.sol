@@ -359,4 +359,52 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         vm.expectRevert(abi.encodeWithSelector(IAllowlist.AllowlistStateIdempotent.selector, user, true));
         oft.setBlacklisted(params);
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // UNPAUSER: revoke a pauser
+    // ---------------------------------------------------------------------------------------------
+
+    function test_RevokePauser_RemovesPauserOnly() public {
+        address other = makeAddr("otherPauser");
+        vm.startPrank(owner);
+        oft.setRole(other, oft.PAUSER_ROLE(), true);
+        oft.setRole(pauser, MESSAGE_OPERATOR_ROLE, true);
+        vm.stopPrank();
+
+        vm.prank(unpauser);
+        oft.revokePauser(pauser);
+
+        assertFalse(oft.hasRole(pauser, oft.PAUSER_ROLE()), "pauser kept PAUSER");
+        assertTrue(oft.hasRole(pauser, MESSAGE_OPERATOR_ROLE), "other role of the revoked account");
+        assertTrue(oft.hasRole(other, oft.PAUSER_ROLE()), "other pauser");
+        assertTrue(oft.hasRole(unpauser, oft.UNPAUSER_ROLE()), "unpauser");
+        assertTrue(oft.hasRole(minter, oft.MINTER_ROLE()), "minter");
+        assertTrue(oft.hasRole(blacklister, BLACKLISTER_ROLE), "blacklister");
+        assertTrue(oft.hasRole(whitelister, WHITELISTER_ROLE), "whitelister");
+        assertTrue(oft.hasRole(messageOperator, MESSAGE_OPERATOR_ROLE), "message operator");
+        assertEq(oft.roleHolders(oft.PAUSER_ROLE()).length, 1, "pauser count");
+
+        vm.startPrank(pauser);
+        vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+        oft.pauseBridge();
+        vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+        oft.setLanePaused(PEER_EID, true);
+        vm.stopPrank();
+    }
+
+    function test_RevokePauser_NonPauserReverts() public {
+        vm.prank(unpauser);
+        vm.expectRevert(abi.encodeWithSelector(OFTControls.NotPauser.selector, user));
+        oft.revokePauser(user);
+    }
+
+    function test_RevokePauser_OnlyUnpauser() public {
+        address[4] memory callers = [pauser, owner, blacklister, user];
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+            oft.revokePauser(pauser);
+        }
+        assertTrue(oft.hasRole(pauser, oft.PAUSER_ROLE()));
+    }
 }

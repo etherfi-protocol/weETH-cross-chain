@@ -100,6 +100,12 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         _unpause();
     }
 
+    /// @notice Lets the UNPAUSER take PAUSER from a lost or misbehaving key without the owner timelock. It
+    /// cannot grant or remove any other role. Reverts when `account` is not a pauser, so a wrong address shows.
+    function revokePauser(address account) external onlyRole(UNPAUSER_ROLE) {
+        if (!_revokeRole(PAUSER_ROLE, account)) revert NotPauser(account);
+    }
+
     /**
      * @dev Overrides the role admin logic from AccessControlUpgradeable to restrict granting roles to the owner
      */

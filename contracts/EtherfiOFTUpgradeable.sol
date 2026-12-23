@@ -103,6 +103,13 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         _unpause();
     }
 
+    /// @notice Lets the UNPAUSER take PAUSER from a lost or misbehaving key without the owner timelock. It
+    /// cannot grant or remove any other role. Reverts when `account` is not a pauser, so a wrong address shows.
+    function revokePauser(address account) external onlyRole(UNPAUSER_ROLE) {
+        if (!hasRole(account, PAUSER_ROLE)) revert NotPauser(account);
+        _setRole(account, PAUSER_ROLE, false);
+    }
+
     /**
      * @dev Sets the status of `role` of `holder` to `active`.
      * Only the owner can set roles.
