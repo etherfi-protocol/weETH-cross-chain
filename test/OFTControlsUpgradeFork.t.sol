@@ -108,6 +108,12 @@ contract OFTControlsUpgradeForkTest is Test {
         }
         assertEq(address(uint160(uint256(vm.load(c.oft, ERC1967Utils.IMPLEMENTATION_SLOT)))), newImpl);
 
+        // right after the upgrade step, before any other batch: every live inbound lane still delivers
+        _everyLiveLaneReceives(c);
+        _unconfiguredLaneReverts(c);
+        string memory roles = string.concat("output/oft-controls/", c.name, "-roles");
+        if (vm.exists(string.concat(roles, "-schedule.json"))) _scheduleWaitExecute(roles);
+
         _controlsAreOff(c);
         _rolesFromBatch(c);
         _existingFlowsStillWork(c);
@@ -159,8 +165,42 @@ contract OFTControlsUpgradeForkTest is Test {
         new UpgradeBatch().run();
 
         _scheduleWaitExecute(string.concat("output/oft-controls/", c.name, "-upgrade"));
-        string memory roles = string.concat("output/oft-controls/", c.name, "-roles");
-        if (vm.exists(string.concat(roles, "-schedule.json"))) _scheduleWaitExecute(roles);
+    }
+
+    /// @dev Delivers a small amount from every registry chain the contract peers with and accepts inbound from.
+    /// Lanes whose live inbound limit is 0 (exit-only routes) are closed before the upgrade too, so they are skipped.
+    function _everyLiveLaneReceives(Target memory c) internal {
+        string memory chains = vm.readFile("registry/chains.json");
+        string[] memory names = vm.parseJsonKeys(chains, "$");
+        uint256 lanes;
+        for (uint256 i = 0; i < names.length; i++) {
+            uint32 eid = uint32(vm.parseJsonUint(chains, string.concat(".", names[i], ".L2_EID")));
+            if (IOFTCommon(c.oft).peers(eid) == bytes32(0)) continue;
+            (,, uint256 limit, ) = EtherfiOFTUpgradeable(c.oft).inboundRateLimits(eid);
+            if (limit == 0) continue;
+            uint256 amount = limit < 0.01 ether ? limit - (limit % 1e12) : 0.01 ether;
+            uint256 before = _balance(c, user2);
+            (bool ok, bytes memory err) = _receiveFrom(c, eid, user2, amount);
+            assertTrue(ok, string.concat(c.name, ": inbound from ", names[i], " failed after the upgrade: ", vm.toString(err)));
+            assertEq(_balance(c, user2) - before, amount, "inbound amount");
+            lanes++;
+        }
+        assertGt(lanes, 0, "no live inbound lane");
+        emit log_named_uint(string.concat(c.name, ": live inbound lanes that deliver right after the upgrade"), lanes);
+    }
+
+    /// @dev A lane with a peer but no inbound limit fails closed.
+    function _unconfiguredLaneReverts(Target memory c) internal {
+        uint32 eid = 30999;
+        (,, uint256 limit, ) = EtherfiOFTUpgradeable(c.oft).inboundRateLimits(eid);
+        assertEq(limit, 0, "test eid already has a limit");
+        vm.prank(_owner(c));
+        EtherfiOFTUpgradeable(c.oft).setPeer(eid, bytes32(uint256(uint160(makeAddr("unconfiguredPeer")))));
+        (bool ok, bytes memory err) = _receiveFrom(c, eid, user2, 1 ether);
+        assertFalse(ok, "unconfigured lane delivered");
+        assertEq(bytes4(err), PairwiseRateLimiter.InboundRateLimitExceeded.selector, "unconfigured lane revert");
+        vm.prank(_owner(c));
+        EtherfiOFTUpgradeable(c.oft).setPeer(eid, bytes32(0));
     }
 
     /// @dev Replays one Safe bundle pair: schedule from the proposer Safe, early execute reverts, wait, execute.
@@ -324,10 +364,17 @@ contract OFTControlsUpgradeForkTest is Test {
     }
 
     function _receive(Target memory c, address to, uint256 amountLD) internal returns (bool ok) {
-        Origin memory origin = Origin(c.peerEid, IOFTCommon(c.oft).peers(c.peerEid), 1);
+        (ok, ) = _receiveFrom(c, c.peerEid, to, amountLD);
+    }
+
+    function _receiveFrom(Target memory c, uint32 srcEid, address to, uint256 amountLD)
+        internal
+        returns (bool ok, bytes memory err)
+    {
+        Origin memory origin = Origin(srcEid, IOFTCommon(c.oft).peers(srcEid), 1);
         bytes memory message = abi.encodePacked(bytes32(uint256(uint160(to))), uint64(amountLD / 1e12));
         vm.prank(c.endpoint);
-        (ok, ) = c.oft.call(
+        (ok, err) = c.oft.call(
             abi.encodeWithSignature(
                 "lzReceive((uint32,bytes32,uint64),bytes32,bytes,address,bytes)",
                 origin,
@@ -434,15 +481,25 @@ contract OFTControlsUpgradeForkTest is Test {
         assertEq(window, 4 hours, "aggregate window");
         emit log_named_decimal_uint("aggregate inbound cap (weETH)", cap, 18);
 
-        // the receives earlier in this test are already in flight on the shared cap: leave room for 1 weETH
+        // the receives earlier in this test are already in flight on the shared cap: leave room for 1.5 weETH,
+        // then let two lanes together go past it while each stays far under its own lane limit
         (uint256 inFlight, ) = a.getAmountCanBeReceived(aggregateEid);
         assertGt(inFlight, 0, "earlier receives did not count against the aggregate cap");
         PairwiseRateLimiter.RateLimitConfig[] memory cfg = new PairwiseRateLimiter.RateLimitConfig[](1);
-        cfg[0] = PairwiseRateLimiter.RateLimitConfig(aggregateEid, inFlight + 1 ether, window);
+        cfg[0] = PairwiseRateLimiter.RateLimitConfig(aggregateEid, inFlight + 1.5 ether, window);
         vm.prank(_owner(c));
         a.setInboundRateLimits(cfg);
-        assertFalse(_receive(c, user2, 2 ether), "aggregate cap did not bind");
-        assertTrue(_receive(c, user2, 1 ether), "receive under the aggregate cap");
+        uint32 opEid = 30111;
+        (bool ok, ) = _receiveFrom(c, c.peerEid, user2, 1 ether);
+        assertTrue(ok, "first lane under the aggregate cap");
+        (, uint256 opRoom) = a.getAmountCanBeReceived(opEid);
+        assertGt(opRoom, 1 ether, "second lane has room of its own");
+        bytes memory err;
+        (ok, err) = _receiveFrom(c, opEid, user2, 1 ether);
+        assertFalse(ok, "two lanes together went past the aggregate cap");
+        assertEq(bytes4(err), PairwiseRateLimiter.InboundRateLimitExceeded.selector, "aggregate revert");
+        (ok, ) = _receiveFrom(c, opEid, user2, 0.5 ether);
+        assertTrue(ok, "second lane up to what the aggregate cap leaves");
     }
 
     // ---------------------------------------------------------------------------------------------
