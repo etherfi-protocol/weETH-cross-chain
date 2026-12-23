@@ -5,13 +5,14 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {EnumerableRoles} from "solady/src/auth/EnumerableRoles.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
+import {ICreditRedirect} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
 import {SendParam, OFTReceipt, MessagingFee} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 import {Origin} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/OAppUpgradeable.sol";
 
 import {EtherfiOFTUpgradeable} from "../contracts/EtherfiOFTUpgradeable.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
 import {PairwiseRateLimiter} from "../contracts/PairwiseRateLimiter.sol";
-import {PausableUntil} from "../contracts/PausableUntil.sol";
+import {OFTEndpointMock} from "./mock/OFTEndpointMock.sol";
 import {OFTControlsL2Base} from "./base/OFTControlsL2Base.sol";
 
 contract OFTControlsL2Test is OFTControlsL2Base {
@@ -21,12 +22,11 @@ contract OFTControlsL2Test is OFTControlsL2Base {
 
     function test_Defaults_ControlsOff() public view {
         assertEq(uint8(oft.allowlistMode()), uint8(IAllowlist.AllowlistMode.Open));
-        assertEq(oft.defaultFeeBps(), 0);
         assertFalse(oft.isLanePaused(PEER_EID));
-        assertEq(oft.pausedUntil(), 0);
-        assertEq(oft.pauseUntilDuration(), 1 days);
-        assertEq(oft.feeDeposit(), feeDeposit);
-        assertEq(oft.escrow(), address(0));
+        assertFalse(oft.paused());
+        ICreditRedirect.CreditRedirectConfig memory config = oft.creditRedirectConfig();
+        assertEq(config.allowlist, address(0));
+        assertEq(config.escrow, address(0));
         assertTrue(oft.isAllowlisted(user));
     }
 
@@ -58,88 +58,22 @@ contract OFTControlsL2Test is OFTControlsL2Base {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // bridge fee
-    // ---------------------------------------------------------------------------------------------
-
-    function test_Fee_SplitsSentAmountAndMintsFee() public {
-        vm.prank(owner);
-        oft.setDefaultFeeBps(50);
-
-        OFTReceipt memory receipt = _send(user, 100 ether, 99 ether);
-        assertEq(receipt.amountSentLD, 100 ether);
-        assertEq(receipt.amountReceivedLD, 99.5 ether);
-        assertEq(oft.balanceOf(feeDeposit), 0.5 ether);
-        assertEq(oft.balanceOf(user), 900 ether);
-        // supply drops by what the destination mints
-        assertEq(oft.totalSupply(), 900.5 ether);
-        // destination amount in the message is the post-fee amount in shared decimals
-        bytes memory message = endpoint.lastMessage();
-        uint64 amountSD;
-        assembly {
-            amountSD := shr(192, mload(add(message, 64)))
-        }
-        assertEq(uint256(amountSD) * 1e12, 99.5 ether);
-    }
-
-    function test_Fee_DustComesOutOfFee() public {
-        vm.prank(owner);
-        oft.setDefaultFeeBps(50);
-
-        uint256 amount = 1 ether + 3e12 + 7;
-        OFTReceipt memory receipt = _send(user, amount, 0);
-        assertEq(receipt.amountSentLD, 1 ether + 3e12);
-        assertEq(receipt.amountReceivedLD % 1e12, 0);
-        assertEq(oft.balanceOf(feeDeposit), receipt.amountSentLD - receipt.amountReceivedLD);
-        assertGe(oft.balanceOf(feeDeposit), (receipt.amountSentLD * 50) / 10_000);
-    }
-
-    function test_Fee_SlippageProtectionTrips() public {
-        vm.prank(owner);
-        oft.setDefaultFeeBps(50);
-        vm.expectRevert();
-        this.sendExternalWithMin(user, 100 ether, 100 ether);
-    }
-
-
-    function test_Fee_QuoteOFTShowsFee() public {
-        vm.prank(owner);
-        oft.setDefaultFeeBps(100);
-        SendParam memory param = SendParam(PEER_EID, bytes32(uint256(1)), 100 ether, 0, "", "", "");
-        (, , OFTReceipt memory receipt) = oft.quoteOFT(param);
-        assertEq(receipt.amountReceivedLD, 99 ether);
-    }
-
-    function test_Fee_CappedAndNeedsDeposit() public {
-        vm.startPrank(owner);
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.FeeTooHigh.selector, uint16(101)));
-        oft.setDefaultFeeBps(101);
-        oft.setDefaultFeeBps(100);
-        vm.stopPrank();
-
-        vm.prank(user);
-        vm.expectRevert();
-        oft.setDefaultFeeBps(1);
-    }
-
-    function test_Fee_NeedsDepositBeforeEnable() public {
-        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint));
-        EtherfiOFTUpgradeable fresh = EtherfiOFTUpgradeable(address(new ERC1967Proxy(
-            address(impl),
-            abi.encodeCall(EtherfiOFTUpgradeable.initialize, ("Wrapped eETH", "weETH", owner))
-        )));
-        vm.prank(owner);
-        vm.expectRevert(OFTControls.FeeDepositNotSet.selector);
-        fresh.setDefaultFeeBps(10);
-    }
-
-    // ---------------------------------------------------------------------------------------------
     // blacklist / whitelist
     // ---------------------------------------------------------------------------------------------
 
-    function test_Blacklist_ModeNeedsEscrow() public {
-        vm.prank(owner);
-        vm.expectRevert(OFTControls.EscrowNotSet.selector);
+    function test_Blacklist_ModeNeedsCreditRedirect() public {
+        vm.startPrank(owner);
+        vm.expectRevert(OFTControls.CreditRedirectNotSet.selector);
         oft.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
+        vm.expectRevert(OFTControls.CreditRedirectNotSet.selector);
+        oft.setAllowlistMode(IAllowlist.AllowlistMode.Whitelist);
+        vm.stopPrank();
+    }
+
+    function test_AllowlistMode_OnlyOwner() public {
+        vm.prank(blacklister);
+        vm.expectRevert();
+        oft.setAllowlistMode(IAllowlist.AllowlistMode.Open);
     }
 
     function test_Blacklist_OnlyBlacklisterRole() public {
@@ -207,7 +141,7 @@ contract OFTControlsL2Test is OFTControlsL2Base {
 
     function test_Whitelist_OnlyWhitelistedMove() public {
         vm.startPrank(owner);
-        oft.setEscrow(escrow);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(oft), escrow));
         oft.setAllowlistMode(IAllowlist.AllowlistMode.Whitelist);
         vm.stopPrank();
 
@@ -231,7 +165,7 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         _blacklist(user2);
 
         vm.expectEmit(true, true, false, true, address(oft));
-        emit OFTControls.CreditRedirected(user2, escrow, 25 ether);
+        emit ICreditRedirect.CreditRedirected(user2, escrow, 25 ether);
         _receive(user2, 25 ether);
 
         assertEq(oft.balanceOf(user2), 0);
@@ -242,140 +176,35 @@ contract OFTControlsL2Test is OFTControlsL2Base {
     function test_CreditRedirect_EscrowCannotBeClearedWhileEnforced() public {
         _enableBlacklistMode();
         vm.prank(owner);
-        vm.expectRevert(OFTControls.EscrowNotSet.selector);
-        oft.setEscrow(address(0));
+        vm.expectRevert(OFTControls.CreditRedirectNotSet.selector);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(0), address(0)));
     }
 
-    function test_CreditRedirect_OnlyOwnerSetsEscrow() public {
+    function test_CreditRedirect_ConfigNeedsBothFields() public {
+        vm.startPrank(owner);
+        vm.expectRevert(ICreditRedirect.InvalidCreditRedirectConfig.selector);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(oft), address(0)));
+        vm.expectRevert(ICreditRedirect.InvalidCreditRedirectConfig.selector);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(0), escrow));
+        vm.stopPrank();
+    }
+
+    function test_CreditRedirect_OnlyOwnerSetsConfig() public {
         vm.prank(blacklister);
         vm.expectRevert();
-        oft.setEscrow(escrow);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(oft), escrow));
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // recoverFunds
-    // ---------------------------------------------------------------------------------------------
-
-    function test_Recover_OnlyFromBlacklistedInBlacklistMode() public {
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(EtherfiOFTUpgradeable.CannotRecoverFrom.selector, user));
-        oft.recoverFunds(user, owner, 1 ether);
-
+    function test_CreditRedirect_AllowedRecipientIsCreditedDirectly() public {
         _enableBlacklistMode();
-
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(EtherfiOFTUpgradeable.CannotRecoverFrom.selector, user));
-        oft.recoverFunds(user, owner, 1 ether);
-
-        _blacklist(user);
-        vm.expectEmit(true, true, false, true, address(oft));
-        emit EtherfiOFTUpgradeable.FundsRecovered(user, escrow, 400 ether);
-        vm.prank(owner);
-        oft.recoverFunds(user, escrow, 400 ether);
-
-        assertEq(oft.balanceOf(user), 600 ether);
-        assertEq(oft.balanceOf(escrow), 400 ether);
-    }
-
-    function test_Recover_NotPossibleInWhitelistMode() public {
-        _blacklist(user);
-        vm.startPrank(owner);
-        oft.setEscrow(escrow);
-        oft.setAllowlistMode(IAllowlist.AllowlistMode.Whitelist);
-        vm.expectRevert(abi.encodeWithSelector(EtherfiOFTUpgradeable.CannotRecoverFrom.selector, user2));
-        oft.recoverFunds(user2, owner, 0);
-        vm.stopPrank();
-    }
-
-    function test_Recover_OnlyOwner() public {
-        _enableBlacklistMode();
-        _blacklist(user);
-        vm.prank(blacklister);
-        vm.expectRevert();
-        oft.recoverFunds(user, blacklister, 1 ether);
+        _receive(user2, 5 ether);
+        assertEq(oft.balanceOf(user2), 5 ether);
+        assertEq(oft.balanceOf(escrow), 0);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // pause until (guardian) and per-lane pause
+    // pauses
     // ---------------------------------------------------------------------------------------------
-
-    function test_PauseUntil_StopsBridgeThenExpires() public {
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
-        uint256 until = oft.pausedUntil();
-        assertEq(until, block.timestamp + 1 days);
-
-        vm.expectRevert(abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, until));
-        this.sendExternal(user, 1 ether);
-
-        vm.expectRevert(abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, until));
-        this.receiveExternal(user2, 1 ether);
-
-        vm.warp(until + 1);
-        _send(user, 1 ether, 1 ether);
-        _receive(user2, 1 ether);
-    }
-
-
-    function test_PauseUntil_UnpauserCanEndEarly() public {
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
-        vm.prank(unpauser);
-        oft.unpauseBridgeUntil();
-        _send(user, 1 ether, 1 ether);
-    }
-
-    function test_PauseUntil_GuardianCannotRepause() public {
-        vm.startPrank(guardian);
-        oft.pauseBridgeUntil();
-        vm.warp(block.timestamp + 1 days + 1);
-        vm.expectRevert(PausableUntil.PauserCooldownStillActive.selector);
-        oft.pauseBridgeUntil();
-        vm.warp(block.timestamp + 1 days);
-        oft.pauseBridgeUntil();
-        vm.stopPrank();
-    }
-
-    function test_PauseUntil_GuardianCannotUseIndefinitePause() public {
-        vm.prank(guardian);
-        vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
-        oft.pauseBridge();
-    }
-
-    function test_PauseUntil_OnlyGuardianRole() public {
-        vm.prank(pauser);
-        vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
-        oft.pauseBridgeUntil();
-    }
-
-    function test_PauseUntil_DurationBoundsAndOwnerOnly() public {
-        vm.startPrank(owner);
-        vm.expectRevert(PausableUntil.InvalidPauseUntilDuration.selector);
-        oft.setPauseUntilDuration(1 hours);
-        vm.expectRevert(PausableUntil.InvalidPauseUntilDuration.selector);
-        oft.setPauseUntilDuration(4 days);
-        oft.setPauseUntilDuration(12 hours);
-        vm.stopPrank();
-        assertEq(oft.pauseUntilDuration(), 12 hours);
-
-        vm.prank(guardian);
-        vm.expectRevert();
-        oft.setPauseUntilDuration(1 days);
-    }
-
-    function test_PauseUntil_NeedsDurationConfigured() public {
-        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint));
-        EtherfiOFTUpgradeable fresh = EtherfiOFTUpgradeable(address(new ERC1967Proxy(
-            address(impl),
-            abi.encodeCall(EtherfiOFTUpgradeable.initialize, ("Wrapped eETH", "weETH", owner))
-        )));
-        vm.startPrank(owner);
-        fresh.setRole(guardian, PAUSER_UNTIL_ROLE, true);
-        vm.stopPrank();
-        vm.prank(guardian);
-        vm.expectRevert(OFTControls.PauseUntilDurationNotSet.selector);
-        fresh.pauseBridgeUntil();
-    }
 
     function test_GlobalPause_StillWorks() public {
         vm.prank(pauser);
@@ -415,54 +244,75 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         oft.setLanePaused(PEER_EID, false);
     }
 
+    function test_GlobalPause_StopsSyncPoolMint() public {
+        vm.prank(pauser);
+        oft.pauseBridge();
+        vm.prank(minter);
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        oft.mint(user, 1 ether);
+
+        vm.prank(unpauser);
+        oft.unpauseBridge();
+        vm.prank(minter);
+        oft.mint(user, 1 ether);
+        assertEq(oft.balanceOf(user), 1001 ether);
+    }
+
+    function test_LanePause_DoesNotStopMint() public {
+        vm.prank(pauser);
+        oft.setLanePaused(PEER_EID, true);
+        vm.prank(minter);
+        oft.mint(user, 1 ether);
+        assertEq(oft.balanceOf(user), 1001 ether);
+    }
+
     // ---------------------------------------------------------------------------------------------
-    // per-lane fee and enumerable lists
+    // message operator: skip, clear, nilify, burn
     // ---------------------------------------------------------------------------------------------
 
-    function test_Fee_LaneOverrideBeatsDefault() public {
-        vm.startPrank(owner);
-        oft.setDefaultFeeBps(10);
-        oft.setFeeBps(PEER_EID, 100, true);
+    function test_MessageOperator_CallsReachTheEndpointAsTheOApp() public {
+        Origin memory origin = Origin(PEER_EID, peer, 7);
+        vm.startPrank(messageOperator);
+        oft.skip(PEER_EID, peer, 7);
+        assertEq(endpoint.lastChannelCall(), abi.encodeCall(OFTEndpointMock.skip, (address(oft), PEER_EID, peer, 7)));
+        oft.clear(origin, bytes32("guid"), hex"beef");
+        assertEq(
+            endpoint.lastChannelCall(),
+            abi.encodeCall(OFTEndpointMock.clear, (address(oft), origin, bytes32("guid"), hex"beef"))
+        );
+        oft.nilify(PEER_EID, peer, 7, bytes32("hash"));
+        assertEq(
+            endpoint.lastChannelCall(),
+            abi.encodeCall(OFTEndpointMock.nilify, (address(oft), PEER_EID, peer, 7, bytes32("hash")))
+        );
+        oft.burn(PEER_EID, peer, 7, bytes32("hash"));
+        assertEq(
+            endpoint.lastChannelCall(),
+            abi.encodeCall(OFTEndpointMock.burn, (address(oft), PEER_EID, peer, 7, bytes32("hash")))
+        );
         vm.stopPrank();
-        assertEq(oft.getFee(PEER_EID, 100 ether), 1 ether);
-        assertEq(oft.getFee(30999, 100 ether), 0.1 ether);
-
-        OFTReceipt memory receipt = _send(user, 100 ether, 0);
-        assertEq(receipt.amountReceivedLD, 99 ether);
-        assertEq(oft.balanceOf(feeDeposit), 1 ether);
     }
 
-    function test_Fee_DisabledLaneFallsBackToDefault() public {
-        vm.startPrank(owner);
-        oft.setDefaultFeeBps(10);
-        oft.setFeeBps(PEER_EID, 100, true);
-        oft.setFeeBps(PEER_EID, 100, false);
-        vm.stopPrank();
-        assertEq(oft.getFee(PEER_EID, 100 ether), 0.1 ether);
+    function test_MessageOperator_OnlyRoleHolder() public {
+        Origin memory origin = Origin(PEER_EID, peer, 7);
+        address[3] memory others = [owner, pauser, user];
+        for (uint256 i = 0; i < others.length; i++) {
+            vm.startPrank(others[i]);
+            vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+            oft.skip(PEER_EID, peer, 7);
+            vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+            oft.clear(origin, bytes32("guid"), hex"beef");
+            vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+            oft.nilify(PEER_EID, peer, 7, bytes32("hash"));
+            vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+            oft.burn(PEER_EID, peer, 7, bytes32("hash"));
+            vm.stopPrank();
+        }
     }
 
-    function test_Fee_LaneFeeIsAlsoCapped() public {
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.FeeTooHigh.selector, uint16(101)));
-        oft.setFeeBps(PEER_EID, 101, true);
-    }
-
-    function test_Fee_LaneFeeNeedsDeposit() public {
-        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint));
-        EtherfiOFTUpgradeable fresh = EtherfiOFTUpgradeable(address(new ERC1967Proxy(
-            address(impl),
-            abi.encodeCall(EtherfiOFTUpgradeable.initialize, ("Wrapped eETH", "weETH", owner))
-        )));
-        vm.prank(owner);
-        vm.expectRevert(OFTControls.FeeDepositNotSet.selector);
-        fresh.setFeeBps(PEER_EID, 10, true);
-    }
-
-    function test_Fee_OnlyOwnerSetsLaneFee() public {
-        vm.prank(blacklister);
-        vm.expectRevert();
-        oft.setFeeBps(PEER_EID, 10, true);
-    }
+    // ---------------------------------------------------------------------------------------------
+    // enumerable lists
+    // ---------------------------------------------------------------------------------------------
 
     function test_Allowlist_ListsAreEnumerable() public {
         _blacklist(user);

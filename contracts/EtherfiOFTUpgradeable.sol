@@ -2,31 +2,26 @@
 pragma solidity ^0.8.22;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
-import {ERC20Upgradeable} from "@openzeppelin/contracts-upgradeable/token/ERC20/ERC20Upgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {EnumerableRoles} from "solady/src/auth/EnumerableRoles.sol";
-import {IFundRecovery} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IFundRecovery.sol";
 
 import {OFTUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/OFTUpgradeable.sol";
 import {IMintableERC20} from "../interfaces/IMintableERC20.sol";
+import {PairwiseRateLimiter} from "./PairwiseRateLimiter.sol";
 import {OFTControls} from "./OFTControls.sol";
 
 /**
  * @title Etherfi mintable upgradeable OFT token
  * @dev Extends MintableOFTUpgradeable with pausing and rate limiting functionality.
- * OFTControls adds the time-bound pause, per-lane pause, allowlist, bridge fee and credit redirect.
+ * OFTControls adds the lane pause, allowlist, credit redirect and message operator calls.
  */
-contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgradeable, OFTControls, IMintableERC20, IFundRecovery {
+contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgradeable, PairwiseRateLimiter, OFTControls, IMintableERC20 {
     uint256 public constant MINTER_ROLE = 1;
     uint256 public constant PAUSER_ROLE = 2;
     uint256 public constant UNPAUSER_ROLE = 3;
     uint256 internal constant BLACKLISTER_ROLE = 4;
     uint256 internal constant WHITELISTER_ROLE = 5;
-    uint256 internal constant PAUSER_UNTIL_ROLE = 6;
-
-    event FundsRecovered(address indexed from, address indexed to, uint256 amount);
-
-    error CannotRecoverFrom(address from);
+    uint256 internal constant MESSAGE_OPERATOR_ROLE = 6;
 
     /**
      * @dev Constructor for MintableOFT
@@ -47,25 +42,15 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         __Ownable_init(owner);
     }
 
-    function _debitView(
-        uint256 _amountLD,
-        uint256 _minAmountLD,
-        uint32 _dstEid
-    ) internal view virtual override returns (uint256 amountSentLD, uint256 amountReceivedLD) {
-        amountSentLD = _removeDust(_amountLD);
-        amountReceivedLD = _amountAfterFee(_dstEid, amountSentLD, decimalConversionRate);
-        if (amountReceivedLD < _minAmountLD) revert SlippageExceeded(amountReceivedLD, _minAmountLD);
-    }
-
     function _debit(
         uint256 _amountLD,
         uint256 _minAmountLD,
         uint32 _dstEid
     ) internal virtual override whenNotPaused() returns (uint256 amountSentLD, uint256 amountReceivedLD) {
-        _checkOutbound(_dstEid, msg.sender);
+        _requireLaneNotPaused(_dstEid);
+        _requireAllowlisted(msg.sender);
         _checkAndUpdateOutboundRateLimit(_dstEid, _amountLD);
-        (amountSentLD, amountReceivedLD) = super._debit(_amountLD, _minAmountLD, _dstEid);
-        if (amountSentLD > amountReceivedLD) _mint(feeDeposit(), amountSentLD - amountReceivedLD);
+        return super._debit(_amountLD, _minAmountLD, _dstEid);
     }
 
     function _credit(
@@ -73,7 +58,7 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused() returns (uint256 amountReceivedLD) {
-        _checkInbound(_srcEid);
+        _requireLaneNotPaused(_srcEid);
         _checkAndUpdateInboundRateLimit(_srcEid, _amountLD);
         address recipient = _redirectCredit(_to, _amountLD);
         super._credit(recipient, _amountLD, 0);
@@ -82,11 +67,11 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
 
     /**
      * @notice Mint function that can only be called by a minter
-     * @dev Used by the SyncPool contract in the native minting flow
+     * @dev Used by the SyncPool contract in the native minting flow. Stops while the bridge is paused.
      * @param _account The account to mint the tokens to
      * @param _amount The amount of tokens to mint
      */
-    function mint(address _account, uint256 _amount) external onlyRole(MINTER_ROLE) {
+    function mint(address _account, uint256 _amount) external onlyRole(MINTER_ROLE) whenNotPaused() {
         _requireAllowlisted(_account);
         _mint(_account, _amount);
     }
@@ -99,18 +84,6 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
             _requireAllowlisted(to);
         }
         super._update(from, to, value);
-    }
-
-    /**
-     * @notice Moves tokens out of a blacklisted address. Only works in Blacklist mode and only for an address
-     * on the blacklist, so a mode change cannot expose other holders.
-     */
-    function recoverFunds(address _from, address _to, uint256 _amount) external onlyOwner() {
-        if (allowlistMode() != AllowlistMode.Blacklist || !isBlacklisted(_from)) revert CannotRecoverFrom(_from);
-        if (_to == address(0)) revert ERC20InvalidReceiver(address(0));
-        // skips the allowlist check in this contract's _update, which would block a blacklisted sender
-        ERC20Upgradeable._update(_from, _to, _amount);
-        emit FundsRecovered(_from, _to, _amount);
     }
     
     function setOutboundRateLimits(RateLimitConfig[] calldata _rateLimitConfigs) external onlyOwner() {
@@ -139,18 +112,9 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         super._setRole(holder, role, active);
     }
 
-    function _checkControlOwner() internal view virtual override {
-        _checkOwner();
-    }
-
     function _checkControlRole(ControlRole role) internal view virtual override {
-        uint256 id;
-        if (role == ControlRole.PAUSER) id = PAUSER_ROLE;
-        else if (role == ControlRole.UNPAUSER) id = UNPAUSER_ROLE;
-        else if (role == ControlRole.PAUSER_UNTIL) id = PAUSER_UNTIL_ROLE;
-        else if (role == ControlRole.BLACKLISTER) id = BLACKLISTER_ROLE;
-        else id = WHITELISTER_ROLE;
-        if (!hasRole(msg.sender, id)) revert EnumerableRolesUnauthorized();
+        uint256[5] memory ids = [PAUSER_ROLE, UNPAUSER_ROLE, BLACKLISTER_ROLE, WHITELISTER_ROLE, MESSAGE_OPERATOR_ROLE];
+        if (!hasRole(msg.sender, ids[uint256(role)])) revert EnumerableRolesUnauthorized();
     }
 
     function updateTokenSymbol(string memory name_, string memory symbol_) external onlyOwner() {

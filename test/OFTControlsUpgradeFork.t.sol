@@ -3,54 +3,61 @@ pragma solidity ^0.8.22;
 
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
-import {ITransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
+import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
-import {SendParam, OFTReceipt, MessagingFee} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
-import {Origin} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/OAppUpgradeable.sol";
+import {ICreditRedirect} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
+import {ILayerZeroEndpointV2, Origin} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+import {IOFT, SendParam, OFTReceipt, MessagingFee, MessagingReceipt} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 
 import {EtherfiOFTUpgradeable} from "../contracts/EtherfiOFTUpgradeable.sol";
 import {EtherfiOFTAdapterUpgradeable} from "../contracts/EtherFiOFTAdapterUpgradeable.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
+import {PairwiseRateLimiter} from "../contracts/PairwiseRateLimiter.sol";
+import {UpgradeBatch} from "../scripts/oft-controls/UpgradeBatch.s.sol";
 
 interface IOFTCommon {
     function owner() external view returns (address);
     function peers(uint32 eid) external view returns (bytes32);
 }
 
+interface ITimelockDelay {
+    function getMinDelay() external view returns (uint256);
+}
+
 /**
- * @notice Upgrades the live weETH proxies on a fork to the new implementation and checks that
- * (1) every pre-upgrade read is unchanged, (2) send and receive still work through the real endpoint,
- * (3) the new controls work on top of the real state.
- * Runs against the public RPCs in registry/chains.json. Use `forge test --match-path
- * test/OFTControlsUpgradeFork.t.sol --threads 1` to stay under public RPC rate limits.
+ * @notice Upgrades the live weETH proxies on a fork through the real authority path and checks the result:
+ * 1. UpgradeBatch.s.sol builds the Safe bundles from live state. The proposer Safe schedules each batch on the
+ *    real timelock, an early execute reverts, the test waits out the real delay and the executor runs it.
+ * 2. Every pre-upgrade read is unchanged, every control is off, and quoteSend, send and receive still work
+ *    through the real endpoint.
+ * 3. The controls work with the role holders the batch granted, and the message operator calls act on packets
+ *    verified on the live endpoint by the live receive library.
+ *
+ * Reads the RPC from registry/chains.json, or from WEETH_RPC_<chain> when set. WEETH_FORK_BLOCK_<chain> pins
+ * the block. Run one chain at a time:
+ *   forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test test_Fork_base --threads 1
  */
 contract OFTControlsUpgradeForkTest is Test {
     address constant L1_WEETH = 0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee;
     uint32 constant ETH_EID = 30101;
-    uint256 constant ROLE_HOLDERS_PAUSER = 18;
-    uint256 constant ROLE_HOLDERS_UNPAUSER = 19;
+    uint32 constant BASE_EID = 30184;
     bytes32 constant REVERTED = keccak256("revert");
+    bytes32 constant NIL_PAYLOAD_HASH = bytes32(type(uint256).max);
 
     struct Target {
         string name;
         address oft;
-        address proxyAdmin;
         address endpoint;
-        uint32 eid;
         bool adapter;
+        uint32 peerEid;
     }
 
-    address feeDeposit = makeAddr("feeDeposit");
+    string policy;
     address escrow = makeAddr("escrow");
     address user = makeAddr("user");
     address user2 = makeAddr("user2");
-    address guardian = makeAddr("guardian");
-    address blacklister = makeAddr("blacklister");
-    address pauser = makeAddr("pauser");
-    address unpauser = makeAddr("unpauser");
-    address minter = makeAddr("minter");
+    address operator = makeAddr("messageOperator");
 
     // ---------------------------------------------------------------------------------------------
     // one test per live chain
@@ -77,30 +84,49 @@ contract OFTControlsUpgradeForkTest is Test {
 
     function _run(string memory name) internal {
         Target memory c = _load(name);
-        vm.createSelectFork(vm.parseJsonString(vm.readFile("registry/chains.json"), string.concat(".", name, ".RPC_URL")));
-        // the lane we exercise: L2s talk to Ethereum, the L1 adapter talks to Base
-        uint32 peerEid = c.adapter ? 30184 : ETH_EID;
-        assertTrue(IOFTCommon(c.oft).peers(peerEid) != bytes32(0), "no peer for test lane");
+        _fork(name);
+        policy = vm.readFile("registry/oft-controls.json");
+        assertTrue(IOFTCommon(c.oft).peers(c.peerEid) != bytes32(0), "no peer for test lane");
 
-        bytes32[] memory before = _snapshot(c, peerEid);
-        address newImpl = _deployImpl(c);
-        _upgrade(c, newImpl);
-        bytes32[] memory afterUpgrade = _snapshot(c, peerEid);
+        bytes32[] memory before = _snapshot(c);
+        (address[] memory pausersBefore, address[] memory unpausersBefore) = _l2RoleHolders(c);
+        address newImpl = c.adapter
+            ? address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, c.endpoint))
+            : address(new EtherfiOFTUpgradeable(c.endpoint));
+        _upgradeThroughTimelocks(c, newImpl);
 
+        bytes32[] memory afterUpgrade = _snapshot(c);
         for (uint256 i = 0; i < before.length; i++) {
-            bool legacyRoleRead = (i == ROLE_HOLDERS_PAUSER || i == ROLE_HOLDERS_UNPAUSER) && before[i] == REVERTED;
-            if (legacyRoleRead && afterUpgrade[i] != before[i]) {
-                // OZ AccessControl chains have no roleHolders(). Their holders are re-granted in the upgrade batch.
-                emit log_named_string(name, "legacy OZ roles: re-grant holders with setRole in the upgrade batch");
-                continue;
-            }
             assertEq(afterUpgrade[i], before[i], string.concat(name, ": read changed after upgrade, index ", vm.toString(i)));
+        }
+        // the batch may add policy holders; every holder from before keeps its role
+        for (uint256 i = 0; i < pausersBefore.length; i++) {
+            assertTrue(EtherfiOFTUpgradeable(c.oft).hasRole(pausersBefore[i], 2), "pauser lost its role");
+        }
+        for (uint256 i = 0; i < unpausersBefore.length; i++) {
+            assertTrue(EtherfiOFTUpgradeable(c.oft).hasRole(unpausersBefore[i], 3), "unpauser lost its role");
         }
         assertEq(address(uint160(uint256(vm.load(c.oft, ERC1967Utils.IMPLEMENTATION_SLOT)))), newImpl);
 
-        _controlsAreOffByDefault(c);
-        _existingFlowsStillWork(c, peerEid);
-        _controlsWorkOnRealState(c, peerEid);
+        _controlsAreOff(c);
+        _rolesFromBatch(c);
+        _existingFlowsStillWork(c);
+        _globalPauseWorks(c);
+        _lanePauseWorks(c);
+        _blacklistWorks(c);
+        if (c.adapter) _aggregateCapWorks(c);
+        _messageOperatorWorksOnVerifiedPackets(c);
+    }
+
+    /// @dev Solady role holders on an L2 token. Legacy OZ AccessControl chains and the adapter have none to list.
+    function _l2RoleHolders(Target memory c) internal returns (address[] memory pausers, address[] memory unpausers) {
+        if (c.adapter) return (pausers, unpausers);
+        (bool ok, bytes memory ret) = c.oft.staticcall(abi.encodeWithSignature("roleHolders(uint256)", 2));
+        if (!ok) return (pausers, unpausers);
+        pausers = abi.decode(ret, (address[]));
+        unpausers = EtherfiOFTUpgradeable(c.oft).roleHolders(3);
+        emit log_named_uint(string.concat(c.name, ": PAUSER holders before upgrade"), pausers.length);
+        if (pausers.length == 1) emit log_named_address("  sole pauser before upgrade", pausers[0]);
     }
 
     function _load(string memory name) internal view returns (Target memory c) {
@@ -108,29 +134,70 @@ contract OFTControlsUpgradeForkTest is Test {
         string memory p = string.concat(".", name);
         c.name = name;
         c.oft = vm.parseJsonAddress(json, string.concat(p, ".OFT"));
-        c.proxyAdmin = vm.parseJsonAddress(json, string.concat(p, ".PROXY_ADMIN"));
         c.endpoint = vm.parseJsonAddress(json, string.concat(p, ".L2_ENDPOINT"));
-        c.eid = uint32(vm.parseJsonUint(json, string.concat(p, ".L2_EID")));
         c.adapter = keccak256(bytes(name)) == keccak256("ethereum");
+        // the lane we exercise: L2s talk to Ethereum, the L1 adapter talks to Base
+        c.peerEid = c.adapter ? BASE_EID : ETH_EID;
     }
 
-    function _deployImpl(Target memory c) internal returns (address) {
-        if (c.adapter) return address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, c.endpoint));
-        return address(new EtherfiOFTUpgradeable(c.endpoint));
-    }
-
-    function _upgrade(Target memory c, address newImpl) internal {
-        address proxyAdminOwner = ProxyAdmin(c.proxyAdmin).owner();
-        vm.prank(proxyAdminOwner);
-        ProxyAdmin(c.proxyAdmin).upgradeAndCall(
-            ITransparentUpgradeableProxy(c.oft),
-            newImpl,
-            ""
-        );
+    function _fork(string memory name) internal {
+        string memory registryRpc =
+            vm.parseJsonString(vm.readFile("registry/chains.json"), string.concat(".", name, ".RPC_URL"));
+        string memory rpc = vm.envOr(string.concat("WEETH_RPC_", name), registryRpc);
+        uint256 blockNumber = vm.envOr(string.concat("WEETH_FORK_BLOCK_", name), uint256(0));
+        if (blockNumber == 0) vm.createSelectFork(rpc);
+        else vm.createSelectFork(rpc, blockNumber);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // 1. nothing that existed before changes
+    // 1. the upgrade, through the real Safe and timelock path
+    // ---------------------------------------------------------------------------------------------
+
+    function _upgradeThroughTimelocks(Target memory c, address newImpl) internal {
+        vm.setEnv("TARGET_CHAIN", c.name);
+        vm.setEnv("OFT_CONTROLS_IMPL", vm.toString(newImpl));
+        new UpgradeBatch().run();
+
+        _scheduleWaitExecute(string.concat("output/oft-controls/", c.name, "-upgrade"));
+        string memory roles = string.concat("output/oft-controls/", c.name, "-roles");
+        if (vm.exists(string.concat(roles, "-schedule.json"))) _scheduleWaitExecute(roles);
+    }
+
+    /// @dev Replays one Safe bundle pair: schedule from the proposer Safe, early execute reverts, wait, execute.
+    function _scheduleWaitExecute(string memory base) internal {
+        (address proposer, address timelock, bytes memory schedule) = _bundle(string.concat(base, "-schedule.json"));
+        (address executor, address timelock2, bytes memory execute) = _bundle(string.concat(base, "-execute.json"));
+        assertEq(timelock, timelock2, "schedule and execute target different timelocks");
+        uint256 delay = ITimelockDelay(timelock).getMinDelay();
+        assertGt(delay, 0, "timelock has no delay");
+
+        vm.prank(proposer);
+        (bool ok, bytes memory ret) = timelock.call(schedule);
+        assertTrue(ok, string.concat("schedule failed: ", vm.toString(ret)));
+
+        uint256 scheduledAt = vm.getBlockTimestamp();
+        vm.warp(scheduledAt + delay - 1);
+        vm.prank(executor);
+        (ok, ) = timelock.call(execute);
+        assertFalse(ok, "execute before the delay should revert");
+
+        vm.warp(scheduledAt + delay);
+        vm.prank(executor);
+        (ok, ret) = timelock.call(execute);
+        assertTrue(ok, string.concat("execute failed: ", vm.toString(ret)));
+        emit log_named_uint(string.concat(base, ": executed after delay (s)"), delay);
+    }
+
+    function _bundle(string memory file) internal view returns (address safe, address to, bytes memory data) {
+        string memory json = vm.readFile(file);
+        safe = vm.parseJsonAddress(json, ".safeAddress");
+        to = vm.parseJsonAddress(json, ".transactions[0].to");
+        data = vm.parseJsonBytes(json, ".transactions[0].data");
+        assertFalse(vm.keyExistsJson(json, ".transactions[1]"), "bundle should hold one timelock call");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 2. nothing that existed before changes
     // ---------------------------------------------------------------------------------------------
 
     function _sendParam(uint32 dstEid, uint256 amount) internal pure returns (SendParam memory) {
@@ -138,8 +205,9 @@ contract OFTControlsUpgradeForkTest is Test {
     }
 
     /// @dev Hash of the return data of each read, or of the revert, so a missing function matches itself.
-    function _snapshot(Target memory c, uint32 peerEid) internal view returns (bytes32[] memory out) {
-        bytes[] memory calls = new bytes[](20);
+    function _snapshot(Target memory c) internal view returns (bytes32[] memory out) {
+        uint32 peerEid = c.peerEid;
+        bytes[] memory calls = new bytes[](18);
         uint256 n;
         calls[n++] = abi.encodeWithSignature("owner()");
         calls[n++] = abi.encodeWithSignature("paused()");
@@ -159,8 +227,6 @@ contract OFTControlsUpgradeForkTest is Test {
         calls[n++] = abi.encodeWithSignature("getAmountCanBeReceived(uint32)", peerEid);
         calls[n++] = abi.encodeWithSignature("quoteOFT((uint32,bytes32,uint256,uint256,bytes,bytes,bytes))", _sendParam(peerEid, 1 ether));
         calls[n++] = abi.encodeWithSignature("quoteSend((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),bool)", _sendParam(peerEid, 1 ether), false);
-        calls[n++] = abi.encodeWithSignature("roleHolders(uint256)", 2);
-        calls[n++] = abi.encodeWithSignature("roleHolders(uint256)", 3);
 
         out = new bytes32[](n + 3);
         for (uint256 i = 0; i < n; i++) {
@@ -174,19 +240,47 @@ contract OFTControlsUpgradeForkTest is Test {
         out[n + 2] = keccak256(abi.encode(vm.load(c.oft, bytes32(uint256(keccak256(abi.encode(peerEid, uint256(0)))) + 2)), vm.load(c.oft, bytes32(uint256(keccak256(abi.encode(peerEid, uint256(1)))) + 2))));
     }
 
-    function _controlsAreOffByDefault(Target memory c) internal view {
+    function _controlsAreOff(Target memory c) internal view {
         OFTControls oft = OFTControls(c.oft);
         assertEq(uint8(oft.allowlistMode()), uint8(IAllowlist.AllowlistMode.Open), "allowlist not open");
-        assertEq(oft.defaultFeeBps(), 0, "fee not zero");
-        assertEq(oft.feeDeposit(), address(0), "fee deposit");
-        assertEq(oft.escrow(), address(0), "escrow");
-        assertEq(oft.pausedUntil(), 0, "pausedUntil");
-        assertEq(oft.pauseUntilDuration(), 0, "duration");
+        ICreditRedirect.CreditRedirectConfig memory config = oft.creditRedirectConfig();
+        assertEq(config.allowlist, address(0), "redirect allowlist");
+        assertEq(config.escrow, address(0), "redirect escrow");
+        assertFalse(oft.isLanePaused(c.peerEid), "lane paused");
+        assertFalse(PausableUpgradeable(c.oft).paused(), "paused");
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // 2. send and receive through the real endpoint
-    // ---------------------------------------------------------------------------------------------
+    /// @dev The batch handed out the policy's roles and carried the sync-pool minters over.
+    function _rolesFromBatch(Target memory c) internal {
+        address pauser = _policyAddress(c, "pauser");
+        address unpauser = _policyAddress(c, "unpauser");
+        if (c.adapter) {
+            EtherfiOFTAdapterUpgradeable a = EtherfiOFTAdapterUpgradeable(c.oft);
+            assertTrue(a.hasRole(a.PAUSER_ROLE(), pauser), "pauser");
+            assertTrue(a.hasRole(a.UNPAUSER_ROLE(), unpauser), "unpauser");
+            assertTrue(a.hasRole(a.BLACKLISTER_ROLE(), _policyAddress(c, "blacklister")), "blacklister");
+            return;
+        }
+        EtherfiOFTUpgradeable t = EtherfiOFTUpgradeable(c.oft);
+        assertTrue(t.hasRole(pauser, 2), "pauser");
+        assertTrue(t.hasRole(unpauser, 3), "unpauser");
+        assertTrue(t.hasRole(_policyAddress(c, "blacklister"), 4), "blacklister");
+        address[] memory minters = vm.parseJsonAddressArray(policy, string.concat(".chains.", c.name, ".minters"));
+        for (uint256 i = 0; i < minters.length; i++) assertTrue(t.hasRole(minters[i], 1), "minter carried over");
+        address[] memory pausers = t.roleHolders(2);
+        emit log_named_uint(string.concat(c.name, ": PAUSER holders after upgrade"), pausers.length);
+        if (pausers.length == 1) emit log_named_address("  sole pauser", pausers[0]);
+    }
+
+    function _policyAddress(Target memory c, string memory role) internal view returns (address) {
+        string memory own = string.concat(".chains.", c.name, ".", role);
+        string memory key = vm.keyExistsJson(policy, own) ? own : string.concat(".defaults.", role);
+        return vm.parseAddress(vm.parseJsonString(policy, key));
+    }
+
+    function _owner(Target memory c) internal view returns (address) {
+        return IOFTCommon(c.oft).owner();
+    }
 
     function _fund(Target memory c, address to, uint256 amount) internal {
         if (c.adapter) {
@@ -194,10 +288,19 @@ contract OFTControlsUpgradeForkTest is Test {
             vm.prank(c.oft);
             IERC20(L1_WEETH).transfer(to, amount);
         } else {
-            vm.prank(IOFTCommon(c.oft).owner());
-            EtherfiOFTUpgradeable(c.oft).setRole(minter, 1, true);
-            vm.prank(minter);
+            vm.prank(_minter(c));
             EtherfiOFTUpgradeable(c.oft).mint(to, amount);
+        }
+    }
+
+    /// @dev The chain's sync-pool minter when it has one, otherwise a test minter granted by the owner.
+    function _minter(Target memory c) internal returns (address minter) {
+        address[] memory minters = vm.parseJsonAddressArray(policy, string.concat(".chains.", c.name, ".minters"));
+        if (minters.length != 0) return minters[0];
+        minter = makeAddr("testMinter");
+        if (!EtherfiOFTUpgradeable(c.oft).hasRole(minter, 1)) {
+            vm.prank(_owner(c));
+            EtherfiOFTUpgradeable(c.oft).setRole(minter, 1, true);
         }
     }
 
@@ -205,146 +308,197 @@ contract OFTControlsUpgradeForkTest is Test {
         return IERC20(c.adapter ? L1_WEETH : c.oft).balanceOf(who);
     }
 
-    function _send(Target memory c, address from, uint32 dstEid, uint256 amount) internal returns (OFTReceipt memory receipt) {
-        SendParam memory param = SendParam(dstEid, bytes32(uint256(uint160(from))), amount, 0, "", "", "");
+    function _send(Target memory c, address from, uint256 amount) internal returns (bool ok, OFTReceipt memory receipt) {
+        SendParam memory param = SendParam(c.peerEid, bytes32(uint256(uint160(from))), amount, 0, "", "", "");
         MessagingFee memory fee = EtherfiOFTUpgradeable(c.oft).quoteSend(param, false);
+        assertGt(fee.nativeFee, 0, "quoteSend returned no fee");
         vm.deal(from, fee.nativeFee + 1 ether);
         if (c.adapter) {
             vm.prank(from);
             IERC20(L1_WEETH).approve(c.oft, amount);
         }
         vm.prank(from);
-        (, receipt) = EtherfiOFTUpgradeable(c.oft).send{value: fee.nativeFee}(param, fee, from);
+        bytes memory ret;
+        (ok, ret) = c.oft.call{value: fee.nativeFee}(abi.encodeCall(IOFT.send, (param, fee, from)));
+        if (ok) (, receipt) = abi.decode(ret, (MessagingReceipt, OFTReceipt));
     }
 
-    function _receive(Target memory c, uint32 srcEid, address to, uint256 amountLD) internal {
-        Origin memory origin = Origin(srcEid, IOFTCommon(c.oft).peers(srcEid), 1);
+    function _receive(Target memory c, address to, uint256 amountLD) internal returns (bool ok) {
+        Origin memory origin = Origin(c.peerEid, IOFTCommon(c.oft).peers(c.peerEid), 1);
         bytes memory message = abi.encodePacked(bytes32(uint256(uint160(to))), uint64(amountLD / 1e12));
         vm.prank(c.endpoint);
-        EtherfiOFTUpgradeable(c.oft).lzReceive(origin, keccak256("guid"), message, address(0), "");
+        (ok, ) = c.oft.call(
+            abi.encodeWithSignature(
+                "lzReceive((uint32,bytes32,uint64),bytes32,bytes,address,bytes)",
+                origin,
+                keccak256("guid"),
+                message,
+                address(0),
+                ""
+            )
+        );
     }
 
-    function _existingFlowsStillWork(Target memory c, uint32 peerEid) internal {
+    function _existingFlowsStillWork(Target memory c) internal {
         _fund(c, user, 10 ether);
         uint256 userBefore = _balance(c, user);
-
-        OFTReceipt memory receipt = _send(c, user, peerEid, 1 ether);
+        (bool ok, OFTReceipt memory receipt) = _send(c, user, 1 ether);
+        assertTrue(ok, "send through the real endpoint");
         assertEq(receipt.amountSentLD, 1 ether, "sent");
         assertEq(receipt.amountReceivedLD, 1 ether, "received");
         assertEq(_balance(c, user), userBefore - 1 ether, "sender balance");
 
         uint256 user2Before = _balance(c, user2);
-        _receive(c, peerEid, user2, 2 ether);
+        assertTrue(_receive(c, user2, 2 ether), "receive");
         assertEq(_balance(c, user2), user2Before + 2 ether, "recipient balance");
     }
 
     // ---------------------------------------------------------------------------------------------
-    // 3. the new controls on top of the real state
+    // 3. the controls, used by the holders the batch granted
     // ---------------------------------------------------------------------------------------------
 
-    function _grant(Target memory c, address who, uint256 l2RoleId, bytes32 adapterRole) internal {
-        vm.prank(IOFTCommon(c.oft).owner());
-        if (c.adapter) EtherfiOFTAdapterUpgradeable(c.oft).grantRole(adapterRole, who);
-        else EtherfiOFTUpgradeable(c.oft).setRole(who, l2RoleId, true);
+    function _globalPauseWorks(Target memory c) internal {
+        address pauser = _policyAddress(c, "pauser");
+        address unpauser = _policyAddress(c, "unpauser");
+        vm.prank(pauser);
+        EtherfiOFTUpgradeable(c.oft).pauseBridge();
+        (bool ok, ) = _send(c, user, 0.1 ether);
+        assertFalse(ok, "send while paused");
+        assertFalse(_receive(c, user2, 0.1 ether), "receive while paused");
+
+        if (!c.adapter) {
+            address minter = _minter(c);
+            vm.prank(minter);
+            vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+            EtherfiOFTUpgradeable(c.oft).mint(user, 1 ether);
+        }
+
+        // the pauser cannot lift its own pause
+        vm.prank(pauser);
+        (ok, ) = c.oft.call(abi.encodeCall(EtherfiOFTUpgradeable.unpauseBridge, ()));
+        assertFalse(ok, "pauser unpaused");
+
+        vm.prank(unpauser);
+        EtherfiOFTUpgradeable(c.oft).unpauseBridge();
+        (ok, ) = _send(c, user, 0.1 ether);
+        assertTrue(ok, "send after unpause");
     }
 
-    function _controlsWorkOnRealState(Target memory c, uint32 peerEid) internal {
-        // roles: the legacy chains start with empty roles after the upgrade, so grant what each check needs
-        _grant(c, guardian, 6, keccak256("PAUSER_UNTIL_ROLE"));
-        _grant(c, blacklister, 4, keccak256("BLACKLISTER_ROLE"));
-        vm.startPrank(IOFTCommon(c.oft).owner());
-        OFTControls(c.oft).setFeeDeposit(feeDeposit);
-        OFTControls(c.oft).setPauseUntilDuration(1 days);
-        vm.stopPrank();
-        _grant(c, pauser, 2, keccak256("PAUSER_ROLE"));
-        _grant(c, unpauser, 3, keccak256("UNPAUSER_ROLE"));
-
-        _feeWorks(c, peerEid);
-        _blacklistWorks(c, peerEid);
-        _pausesWork(c, peerEid);
-    }
-
-    /// @dev The destination receives the post-fee amount and the fee deposit gets the difference.
-    function _feeWorks(Target memory c, uint32 peerEid) internal {
+    function _lanePauseWorks(Target memory c) internal {
         OFTControls oft = OFTControls(c.oft);
-        address owner = IOFTCommon(c.oft).owner();
-        vm.prank(owner);
-        oft.setDefaultFeeBps(50);
-        uint256 depositBefore = _balance(c, feeDeposit);
-        OFTReceipt memory receipt = _send(c, user, peerEid, 1 ether);
-        assertEq(receipt.amountReceivedLD, 0.995 ether, "post-fee amount");
-        assertEq(_balance(c, feeDeposit) - depositBefore, 0.005 ether, "fee paid");
-        vm.prank(owner);
-        oft.setDefaultFeeBps(0);
+        vm.prank(_policyAddress(c, "pauser"));
+        oft.setLanePaused(c.peerEid, true);
+        (bool ok, ) = _send(c, user, 0.1 ether);
+        assertFalse(ok, "send on a paused lane");
+        assertFalse(_receive(c, user2, 0.1 ether), "receive on a paused lane");
+        vm.prank(_policyAddress(c, "unpauser"));
+        oft.setLanePaused(c.peerEid, false);
+        (ok, ) = _send(c, user, 0.1 ether);
+        assertTrue(ok, "send after lane unpause");
     }
 
-    /// @dev A blocked recipient is redirected to escrow, a blocked holder cannot bridge out, and the
-    /// owner can recover from a blocked holder on the L2 token.
-    function _blacklistWorks(Target memory c, uint32 peerEid) internal {
+    /// @dev A blocked recipient's credit goes to the escrow and a blocked holder cannot bridge out.
+    function _blacklistWorks(Target memory c) internal {
         OFTControls oft = OFTControls(c.oft);
-        address owner = IOFTCommon(c.oft).owner();
-
         _fund(c, user2, 3 ether);
-        vm.startPrank(owner);
-        oft.setEscrow(escrow);
+        vm.startPrank(_owner(c));
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(c.oft, escrow));
         oft.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
         vm.stopPrank();
         IAllowlist.SetAllowlistParam[] memory params = new IAllowlist.SetAllowlistParam[](1);
         params[0] = IAllowlist.SetAllowlistParam(user2, true);
-        vm.prank(blacklister);
+        vm.prank(_policyAddress(c, "blacklister"));
         oft.setBlacklisted(params);
 
         uint256 escrowBefore = _balance(c, escrow);
         uint256 user2Before = _balance(c, user2);
-        _receive(c, peerEid, user2, 1 ether);
+        assertTrue(_receive(c, user2, 1 ether), "receive for a blocked recipient still executes");
         assertEq(_balance(c, escrow) - escrowBefore, 1 ether, "redirected to escrow");
         assertEq(_balance(c, user2), user2Before, "blocked recipient got nothing");
+        (bool ok, ) = _send(c, user2, 0.1 ether);
+        assertFalse(ok, "blocked holder bridged out");
 
-        _expectSendReverts(c, user2, peerEid);
-
-        if (!c.adapter) {
-            vm.prank(owner);
-            EtherfiOFTUpgradeable(c.oft).recoverFunds(user2, escrow, user2Before);
-            assertEq(_balance(c, user2), 0, "recovered");
-        }
-
-        // back to open: the same holder can bridge again, so the revert above came from the blacklist
-        vm.prank(owner);
+        vm.prank(_owner(c));
         oft.setAllowlistMode(IAllowlist.AllowlistMode.Open);
-        if (c.adapter) _send(c, user2, peerEid, 0.1 ether);
+        (ok, ) = _send(c, user2, 0.1 ether);
+        assertTrue(ok, "same holder bridges once the mode is Open");
     }
 
-    /// @dev The guardian pause stops the bridge and expires by itself. A lane pause stops one lane.
-    function _pausesWork(Target memory c, uint32 peerEid) internal {
+    /// @dev The cap the batch set binds nothing today; once the owner lowers it, it limits every lane together.
+    function _aggregateCapWorks(Target memory c) internal {
+        EtherfiOFTAdapterUpgradeable a = EtherfiOFTAdapterUpgradeable(c.oft);
+        uint32 aggregateEid = a.AGGREGATE_INBOUND_EID();
+        (,, uint256 cap, uint256 window) = a.inboundRateLimits(aggregateEid);
+        (,, uint256 laneCap, ) = a.inboundRateLimits(c.peerEid);
+        assertGe(cap, laneCap, "aggregate below a single lane");
+        assertEq(window, 4 hours, "aggregate window");
+        emit log_named_decimal_uint("aggregate inbound cap (weETH)", cap, 18);
+
+        // the receives earlier in this test are already in flight on the shared cap: leave room for 1 weETH
+        (uint256 inFlight, ) = a.getAmountCanBeReceived(aggregateEid);
+        assertGt(inFlight, 0, "earlier receives did not count against the aggregate cap");
+        PairwiseRateLimiter.RateLimitConfig[] memory cfg = new PairwiseRateLimiter.RateLimitConfig[](1);
+        cfg[0] = PairwiseRateLimiter.RateLimitConfig(aggregateEid, inFlight + 1 ether, window);
+        vm.prank(_owner(c));
+        a.setInboundRateLimits(cfg);
+        assertFalse(_receive(c, user2, 2 ether), "aggregate cap did not bind");
+        assertTrue(_receive(c, user2, 1 ether), "receive under the aggregate cap");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 4. message operator calls on packets verified by the live receive library
+    // ---------------------------------------------------------------------------------------------
+
+    function _verify(Target memory c, uint64 nonce, bytes32 guid, bytes memory message) internal returns (Origin memory origin) {
+        origin = Origin(c.peerEid, IOFTCommon(c.oft).peers(c.peerEid), nonce);
+        (address receiveLib, ) = ILayerZeroEndpointV2(c.endpoint).getReceiveLibrary(c.oft, c.peerEid);
+        vm.prank(receiveLib);
+        ILayerZeroEndpointV2(c.endpoint).verify(origin, c.oft, keccak256(abi.encodePacked(guid, message)));
+    }
+
+    function _messageOperatorWorksOnVerifiedPackets(Target memory c) internal {
+        ILayerZeroEndpointV2 ep = ILayerZeroEndpointV2(c.endpoint);
         OFTControls oft = OFTControls(c.oft);
+        bytes32 peer = IOFTCommon(c.oft).peers(c.peerEid);
+        bytes memory message = abi.encodePacked(bytes32(uint256(uint160(user2))), uint64(1e6));
+        uint64 n = ep.inboundNonce(c.oft, c.peerEid, peer);
 
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
-        uint256 until = oft.pausedUntil();
-        _expectSendReverts(c, user, peerEid);
-        vm.warp(until + 1);
-        _send(c, user, peerEid, 0.1 ether);
+        // only the role holder reaches the endpoint
+        vm.prank(_owner(c));
+        vm.expectRevert();
+        oft.skip(c.peerEid, peer, n + 1);
+        vm.prank(_owner(c));
+        if (c.adapter) EtherfiOFTAdapterUpgradeable(c.oft).grantRole(keccak256("MESSAGE_OPERATOR_ROLE"), operator);
+        else EtherfiOFTUpgradeable(c.oft).setRole(operator, 6, true);
 
-        vm.prank(pauser);
-        oft.setLanePaused(peerEid, true);
-        _expectSendReverts(c, user, peerEid);
-        vm.prank(unpauser);
-        oft.setLanePaused(peerEid, false);
-        _send(c, user, peerEid, 0.1 ether);
-    }
+        // skip: the next nonce is passed over without a payload
+        vm.prank(operator);
+        oft.skip(c.peerEid, peer, n + 1);
+        assertEq(ep.lazyInboundNonce(c.oft, c.peerEid, peer), n + 1, "skip");
 
-    function _expectSendReverts(Target memory c, address from, uint32 dstEid) internal {
-        SendParam memory param = SendParam(dstEid, bytes32(uint256(uint160(from))), 0.1 ether, 0, "", "", "");
-        MessagingFee memory fee = EtherfiOFTUpgradeable(c.oft).quoteSend(param, false);
-        vm.deal(from, fee.nativeFee + 1 ether);
-        if (c.adapter) {
-            vm.prank(from);
-            IERC20(L1_WEETH).approve(c.oft, 0.1 ether);
-        }
-        vm.prank(from);
-        (bool ok, ) = c.oft.call{value: fee.nativeFee}(
-            abi.encodeWithSignature("send((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),(uint256,uint256),address)", param, fee, from)
-        );
-        assertFalse(ok, "send should revert");
+        // nilify: a verified packet becomes unexecutable
+        _verify(c, n + 2, bytes32("nilify"), message);
+        vm.prank(operator);
+        oft.nilify(c.peerEid, peer, n + 2, keccak256(abi.encodePacked(bytes32("nilify"), message)));
+        assertEq(ep.inboundPayloadHash(c.oft, c.peerEid, peer, n + 2), NIL_PAYLOAD_HASH, "nilify");
+
+        // clear: a verified packet is dropped without crediting the recipient
+        uint256 user2Before = _balance(c, user2);
+        Origin memory origin = _verify(c, n + 3, bytes32("clear"), message);
+        vm.prank(operator);
+        oft.clear(origin, bytes32("clear"), message);
+        assertEq(ep.inboundPayloadHash(c.oft, c.peerEid, peer, n + 3), bytes32(0), "clear");
+        assertEq(ep.lazyInboundNonce(c.oft, c.peerEid, peer), n + 3, "clear moves the lazy nonce");
+        assertEq(_balance(c, user2), user2Before, "clear credited the recipient");
+
+        // burn: a verified packet at or below the lazy nonce is removed for good
+        _verify(c, n + 4, bytes32("burn"), message);
+        origin = _verify(c, n + 5, bytes32("after"), message);
+        vm.prank(operator);
+        oft.clear(origin, bytes32("after"), message);
+        vm.prank(operator);
+        oft.burn(c.peerEid, peer, n + 4, keccak256(abi.encodePacked(bytes32("burn"), message)));
+        assertEq(ep.inboundPayloadHash(c.oft, c.peerEid, peer, n + 4), bytes32(0), "burn");
+        assertEq(_balance(c, user2), user2Before, "burn credited the recipient");
     }
 }
