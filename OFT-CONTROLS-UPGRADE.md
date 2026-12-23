@@ -9,7 +9,7 @@ each one on separately.
 | Control | What it does | Who can use it | Code |
 |---------|--------------|----------------|------|
 | Global pause (`pauseBridge`) | Exists today. Stops sends and receives. On the L2 token it now also stops `mint`, so the native-minting sync pool cannot mint while the bridge is paused. | `PAUSER` pauses, `UNPAUSER` unpauses. | OpenZeppelin `Pausable` (unchanged) |
-| Lane pause (`setLanePaused`) | Pauses one peer chain in both directions. Other lanes keep working. A message for a paused lane stays in the endpoint and delivers after the unpause. | `PAUSER` pauses, `UNPAUSER` unpauses. | Custom, in `OFTControls` |
+| Lane pause (`setLanePaused`) | Pauses one peer chain in both directions. Other lanes keep working. A message for a paused lane stays in the endpoint and delivers after the unpause. Setting the state a lane already has reverts. | `PAUSER` pauses, `UNPAUSER` unpauses. | Custom, the shared `LanePause.sol` used by every ether.fi OFT repo |
 | Blacklist and whitelist | Blocks addresses from transferring, receiving, minting and bridging out. Modes: Open (default), Blacklist, Whitelist. The lists are enumerable (`getBlacklist`, `blacklistedCount`). | `BLACKLISTER` and `WHITELISTER` edit the lists. The owner picks the mode. | LayerZero `AllowlistBaseUpgradeable` 4.0.27 |
 | Credit redirect | Sends bridged tokens meant for a blocked recipient to an escrow, so the LayerZero message still completes. Must be set before a non-Open mode, and cannot be cleared while one is on. The config points at this contract as the allowlist. | Owner | LayerZero `CreditRedirectBaseUpgradeable` 4.0.27 |
 | Per-lane rate limits | Exist today. Unchanged. | Owner | `PairwiseRateLimiter` (unchanged) |
@@ -21,9 +21,12 @@ The adapter sets the aggregate inbound cap in the upgrade transaction itself, th
 the ProxyAdmin). An unset `PairwiseRateLimiter` entry has a limit of 0 and blocks, so a cap set later
 would stop every inbound transfer between the upgrade and the owner's call. The ProxyAdmin owner on
 Ethereum (10-day timelock) is not the adapter owner (48-hour timelock), so the owner cannot set it in
-the same batch. `UpgradeBatch.s.sol` derives the cap from live state: at least the sum of every lane's
-inbound limit, and refilling at least as fast as all lanes together over 4 hours. It binds nothing
-until the owner lowers it. On 2026-12-23 that came to 37,320 weETH per 4 hours.
+the same batch. The initializer reverts on a limit or window of 0. `UpgradeBatch.s.sol` takes the value
+from `aggregateInboundLimit` and `aggregateInboundWindow` in `registry/oft-controls.json` and fails if
+either is missing, empty or 0. It also prints the cap that binds nothing under the adapter's live lane
+limits (at least their sum, refilling at least as fast as all lanes together) and notes when the policy
+value is below it. The policy holds 37,320 weETH per 4 hours, which is that value on 2026-12-23 (the
+lane limits sum to 37,110), so the cap binds nothing until the owner lowers it.
 
 ## Roles and who holds them
 
@@ -81,15 +84,16 @@ batch. Ethereum needs two batches because its timelocks differ.
 - `PairwiseRateLimiter` and `PausableUntil` are the same as on `master`.
 - The sequential storage slots stay the same: the two `PairwiseRateLimiter` mappings at slots 0
   and 1 (`forge inspect ... storageLayout` lists only those two). All new state lives in namespaced
-  (ERC-7201) storage: `etherfi.storage.OFTControls.LanePause` and the LayerZero allowlist and credit
-  redirect namespaces.
+  (ERC-7201) storage: `etherfi.storage.LanePause` (slot `0x577f33f7…07ba00`, checked in
+  `test_LanePause_StorageSlotIsTheSharedNamespace`) and the LayerZero allowlist and credit redirect
+  namespaces.
 - With the defaults (Open mode, no credit redirect, no pause, no lane pause), `send`, `quoteSend`,
   `quoteOFT` and `lzReceive` return the same results as before.
 
 ## How it is built
 
-`contracts/OFTControls.sol` wires the LayerZero modules in and holds the two custom pieces. Both
-contracts inherit it and map its roles to their own role system.
+`contracts/OFTControls.sol` wires the LayerZero modules and `contracts/LanePause.sol` in and holds the
+message operator calls. Both contracts inherit it and map its roles to their own role system.
 
 From LayerZero (`@layerzerolabs/utils-upgradeable-evm-contracts` 4.0.27, MIT), the Base modules,
 which have no access control of their own: `AllowlistBaseUpgradeable` and
@@ -98,21 +102,22 @@ checks the repo's existing roles.
 
 Custom code, and why:
 
-- Lane pause (about 15 lines). LayerZero's `PauseByIDBaseUpgradeable` cannot be inherited next to
+- Lane pause (`LanePause.sol`, 28 code lines, the same file in every ether.fi OFT repo so it is
+  reviewed once). LayerZero's `PauseByIDBaseUpgradeable` cannot be inherited next to
   OpenZeppelin `Pausable`: `IPauseByID` declares `error Paused(uint256)`, which collides with
   OpenZeppelin's `event Paused(address)`, and both define a `whenNotPaused` modifier. LayerZero's
   `PauseBaseUpgradeable` collides with `PauseByIDBaseUpgradeable` the same way.
 - Message operator calls (about 20 lines). LayerZero's `OAppMessagingChannelBaseUpgradeable` needs
   the newer LayerZero OApp base, which these proxies do not run.
-- Aggregate inbound cap (one check plus a 6-line reinitializer). LayerZero's
+- Aggregate inbound cap (one check plus a 7-line reinitializer). LayerZero's
   `RateLimiterBaseUpgradeable` cannot be inherited next to `PairwiseRateLimiter`: both declare
   structs named `RateLimit` and `RateLimitConfig`. Reusing `PairwiseRateLimiter` keeps it unchanged.
 - The credit redirect guard in `setAllowlistMode` and `setCreditRedirectConfig` (2 lines).
 - A transfer checks the sender and the recipient. It does not check a blocked spender, which can
   only move tokens whose owner approved it.
 
-Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 22,527 (2,049 to spare)
-and the adapter 21,042 (3,534 to spare).
+Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 22,615 (1,961 to spare)
+and the adapter 21,171 (3,405 to spare).
 
 OpenZeppelin moves from 5.0.1 and 5.0.2 to 5.3.0. The bump changes the bytecode of every contract
 this repo rebuilds, so rebuilding a contract this PR does not upgrade no longer reproduces its
@@ -164,8 +169,8 @@ All three read the chain from `registry/chains.json` through `TARGET_CHAIN`.
    - It grants a role only when the holder does not hold it, so no call is a no-op that could
      revert at execution. A policy minter that does not hold `MINTER` today is skipped.
    - An empty address in the policy skips that role and prints why.
-   - On Ethereum it reads every registry lane's inbound limit from the adapter to derive the
-     aggregate cap, and refuses to set a cap of 0.
+   - On Ethereum it reads the aggregate cap from the policy and fails if it is missing, empty or 0.
+     It compares it with every registry lane's live inbound limit on the adapter.
 
 3. `tools/anvil-oft-controls.sh` rehearses the whole thing on two anvil forks (Ethereum and Base):
 
@@ -186,7 +191,7 @@ All three read the chain from `registry/chains.json` through `TARGET_CHAIN`.
 
 ## Test
 
-Unit tests, 51 tests, no network. They include `OFTControlsAttacks.t.sol`, which tries to abuse
+Unit tests, 57 tests, no network. They include `OFTControlsAttacks.t.sol`, which tries to abuse
 each control:
 
 ```bash
@@ -195,9 +200,13 @@ forge test --match-path 'test/OFTControls{L2,Adapter,Attacks}.t.sol'
 
 Fork tests run `UpgradeBatch.s.sol` on each live chain and push its bundles through the real
 timelocks: the proposer Safe schedules, an execute one second early reverts, and the executor runs
-it after the real delay. Then they check that every read is unchanged, `quoteSend`, `send` and
-`lzReceive` still work through the real endpoint, the policy holders can use each control, and the
-message operator calls act on packets verified on the live endpoint by the live receive library.
+it after the real delay. Right after the upgrade step, before any other batch, they check that every
+read from before is unchanged, that a small inbound transfer from every registry chain with a peer and
+a nonzero inbound limit delivers (20 lanes on Ethereum, 75 across the 14 chains), and that a lane with
+a peer but no limit reverts. Then they check that `quoteSend`, `send` and `lzReceive` work through the
+real endpoint, the policy holders can use each control, two lanes together trip a lowered aggregate
+cap on Ethereum, and the message operator calls act on packets verified on the live endpoint by the
+live receive library.
 Each test reads `WEETH_RPC_<chain>` when set and the registry RPC otherwise. Run them one at a time:
 
 ```bash
