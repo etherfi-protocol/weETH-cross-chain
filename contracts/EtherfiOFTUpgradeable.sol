@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.22;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
@@ -8,21 +8,27 @@ import {EnumerableRoles} from "solady/src/auth/EnumerableRoles.sol";
 import {OFTUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/OFTUpgradeable.sol";
 import {IMintableERC20} from "../interfaces/IMintableERC20.sol";
 import {PairwiseRateLimiter} from "./PairwiseRateLimiter.sol";
+import {OFTControls} from "./OFTControls.sol";
 
 /**
  * @title Etherfi mintable upgradeable OFT token
- * @dev Extends MintableOFTUpgradeable with pausing and rate limiting functionality
+ * @dev Extends MintableOFTUpgradeable with pausing and rate limiting functionality.
+ * OFTControls adds the lane pause, allowlist, credit redirect and message operator calls.
  */
-contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgradeable, PairwiseRateLimiter, IMintableERC20 {
+contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgradeable, PairwiseRateLimiter, OFTControls, IMintableERC20 {
     uint256 public constant MINTER_ROLE = 1;
     uint256 public constant PAUSER_ROLE = 2;
     uint256 public constant UNPAUSER_ROLE = 3;
+    uint256 internal constant BLACKLISTER_ROLE = 4;
+    uint256 internal constant WHITELISTER_ROLE = 5;
+    uint256 internal constant MESSAGE_OPERATOR_ROLE = 6;
 
     /**
      * @dev Constructor for MintableOFT
      * @param endpoint The layer zero endpoint address
+     * @param blockedLib LayerZero's BlockedMessageLib on this chain, used by `blockPathway`
      */
-    constructor(address endpoint) OFTUpgradeable(endpoint) {
+    constructor(address endpoint, address blockedLib) OFTUpgradeable(endpoint) OFTControls(blockedLib) {
         _disableInitializers();
     }
 
@@ -42,6 +48,8 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         uint256 _minAmountLD,
         uint32 _dstEid
     ) internal virtual override whenNotPaused() returns (uint256 amountSentLD, uint256 amountReceivedLD) {
+        _requireLaneNotPaused(_dstEid);
+        _requireAllowlisted(msg.sender);
         _checkAndUpdateOutboundRateLimit(_dstEid, _amountLD);
         return super._debit(_amountLD, _minAmountLD, _dstEid);
     }
@@ -51,18 +59,32 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused() returns (uint256 amountReceivedLD) {
+        _requireLaneNotPaused(_srcEid);
         _checkAndUpdateInboundRateLimit(_srcEid, _amountLD);
-        return super._credit(_to, _amountLD, 0);
+        address recipient = _redirectCredit(_to, _amountLD);
+        super._credit(recipient, _amountLD, 0);
+        return recipient == _to ? _amountLD : 0;
     }
 
     /**
      * @notice Mint function that can only be called by a minter
-     * @dev Used by the SyncPool contract in the native minting flow
+     * @dev Used by the SyncPool contract in the native minting flow. Stops while the bridge is paused.
      * @param _account The account to mint the tokens to
      * @param _amount The amount of tokens to mint
      */
-    function mint(address _account, uint256 _amount) external onlyRole(MINTER_ROLE) {
+    function mint(address _account, uint256 _amount) external onlyRole(MINTER_ROLE) whenNotPaused() {
+        _requireAllowlisted(_account);
         _mint(_account, _amount);
+    }
+
+    /// @dev Holder-to-holder transfers need both sides allowlisted. Mint and burn skip the check: the paths
+    /// that mint or burn (`mint`, `_debit`, `_credit`) check the allowlist themselves.
+    function _update(address from, address to, uint256 value) internal virtual override {
+        if (from != address(0) && to != address(0)) {
+            _requireAllowlisted(from);
+            _requireAllowlisted(to);
+        }
+        super._update(from, to, value);
     }
     
     function setOutboundRateLimits(RateLimitConfig[] calldata _rateLimitConfigs) external onlyOwner() {
@@ -82,6 +104,13 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         _unpause();
     }
 
+    /// @notice Lets the UNPAUSER take PAUSER from a lost or misbehaving key without the owner timelock. It
+    /// cannot grant or remove any other role. Reverts when `account` is not a pauser, so a wrong address shows.
+    function revokePauser(address account) external onlyRole(UNPAUSER_ROLE) {
+        if (!hasRole(account, PAUSER_ROLE)) revert NotPauser(account);
+        _setRole(account, PAUSER_ROLE, false);
+    }
+
     /**
      * @dev Sets the status of `role` of `holder` to `active`.
      * Only the owner can set roles.
@@ -89,6 +118,11 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
     function setRole(address holder, uint256 role, bool active) public payable override {
         if (msg.sender != owner()) revert EnumerableRolesUnauthorized();
         super._setRole(holder, role, active);
+    }
+
+    function _checkControlRole(ControlRole role) internal view virtual override {
+        uint256[5] memory ids = [PAUSER_ROLE, UNPAUSER_ROLE, BLACKLISTER_ROLE, WHITELISTER_ROLE, MESSAGE_OPERATOR_ROLE];
+        if (!hasRole(msg.sender, ids[uint256(role)])) revert EnumerableRolesUnauthorized();
     }
 
     function updateTokenSymbol(string memory name_, string memory symbol_) external onlyOwner() {

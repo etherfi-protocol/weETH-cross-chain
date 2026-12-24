@@ -35,6 +35,9 @@ contract TargetLoaderTest is Test, L2Constants {
         assertEq(DEPLOYMENT_LZ_ENDPOINT, json.readAddress(string.concat(base, "L2_ENDPOINT")), "endpoint mismatch");
         assertEq(DEPLOYMENT_SEND_LIB_302, json.readAddress(string.concat(base, "SEND_302")), "send lib mismatch");
         assertEq(DEPLOYMENT_RECEIVE_LIB_302, json.readAddress(string.concat(base, "RECEIVE_302")), "recv lib mismatch");
+        if (vm.keyExistsJson(json, string.concat(base, "BLOCKED_LIB"))) {
+            assertEq(DEPLOYMENT_BLOCKED_LIB, json.readAddress(string.concat(base, "BLOCKED_LIB")), "blocked lib mismatch");
+        }
 
         address[] memory expected = json.readAddressArray(string.concat(base, "LZ_DVN"));
         assertEq(DEPLOYMENT_DVNS.length, expected.length, "DVN count mismatch");

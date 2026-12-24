@@ -21,7 +21,7 @@ contract verifyOFT is ContractCodeChecker, Script, L2Constants, Test {
         vm.createSelectFork(DEPLOYMENT_RPC_URL);
 
         console2.log("#1. Verification of [OFT implementation] bytecode...");
-        EtherfiOFTUpgradeable tmpOFT = new EtherfiOFTUpgradeable(DEPLOYMENT_LZ_ENDPOINT);
+        EtherfiOFTUpgradeable tmpOFT = new EtherfiOFTUpgradeable(DEPLOYMENT_LZ_ENDPOINT, DEPLOYMENT_BLOCKED_LIB);
         verifyContractByteCodeMatch(DEPLOYMENT_OFT_IMPL, address(tmpOFT));
 
         console2.log("#2. Verification of [OFT proxy] bytecode...");

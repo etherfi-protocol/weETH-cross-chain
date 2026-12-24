@@ -25,7 +25,7 @@ contract EtherfiOFTUpgradeableRolesTest is Test {
     function setUp() public {
         lzEndpoint = new SimpleEndpointMock(1);
 
-        EtherfiOFTUpgradeable etherfiOFTImpl = new EtherfiOFTUpgradeable(address(lzEndpoint));
+        EtherfiOFTUpgradeable etherfiOFTImpl = new EtherfiOFTUpgradeable(address(lzEndpoint), makeAddr("blockedLib"));
         etherfiOFT = EtherfiOFTUpgradeable(address(new ERC1967Proxy(
             address(etherfiOFTImpl),
             abi.encodeWithSelector(EtherfiOFTUpgradeable.initialize.selector, "EtherFi Token", "weETH", owner)

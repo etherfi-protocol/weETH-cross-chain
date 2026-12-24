@@ -31,7 +31,7 @@ contract DeployUpgradeableOFTAdapter is Script, L2Constants {
         address scriptDeployer = vm.addr(1);
         vm.startBroadcast(scriptDeployer);
 
-        address adapterImpl = address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, L1_ENDPOINT));
+        address adapterImpl = address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, L1_ENDPOINT, L1_BLOCKED_LIB));
         EtherfiOFTAdapterUpgradeable adapter = EtherfiOFTAdapterUpgradeable(address(
             new TransparentUpgradeableProxy(
                 address(adapterImpl),
