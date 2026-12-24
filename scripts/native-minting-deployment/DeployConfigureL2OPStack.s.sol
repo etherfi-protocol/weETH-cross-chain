@@ -69,6 +69,10 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
 
         EtherfiL2ExchangeRateProvider provider = EtherfiL2ExchangeRateProvider(proxy);
         provider.setRateParameters(Constants.ETH_ADDRESS, config.L2_PRICE_ORACLE, 0, L2_PRICE_ORACLE_HEART_BEAT);
+        // No default: the bounds must sit close to the live rate, so the operator passes them per deployment.
+        provider.setRateBounds(
+            Constants.ETH_ADDRESS, uint128(vm.envUint("MIN_RATE")), uint128(vm.envUint("MAX_RATE"))
+        );
         provider.transferOwnership(config.L2_CONTRACT_CONTROLLER_SAFE);
 
         return proxy;
