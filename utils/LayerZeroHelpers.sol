@@ -14,7 +14,7 @@ library LayerZeroHelpers {
     // TODO: move all layerzero helper functions here
 
     // Converts an address to bytes32
-    function _toBytes32(address addr) public pure returns (bytes32) {
+    function _toBytes32(address addr) internal pure returns (bytes32) {
         return bytes32(uint256(uint160(addr)));
     }
 
@@ -54,7 +54,7 @@ library LayerZeroHelpers {
 
     // Encodes a UlnConfig for a 4-of-4 DVN policy (confirmations=45).
     // DVNs must already be sorted ascending — LZ reverts if not.
-    function _getExpectedUln4(address[4] memory dvns) public pure returns (bytes memory) {
+    function _getExpectedUln4(address[4] memory dvns) internal pure returns (bytes memory) {
         address[] memory requiredDVNs = new address[](4);
         requiredDVNs[0] = dvns[0];
         requiredDVNs[1] = dvns[1];
@@ -91,60 +91,10 @@ library LayerZeroHelpers {
         return abi.encode(ulnConfig);
     }
 
+    // Send or receive config for one lane: all four registry DVNs required, 45 confirmations
     function getDVNConfig(uint32 eid, address[4] memory lzDvn) internal pure returns (SetConfigParam[] memory) {
-        return getDVNConfig(eid, [lzDvn[0], lzDvn[1]]);
-    }
-
-    function getDVNConfig(uint32 eid, address[2] memory lzDvn) internal pure returns (SetConfigParam[] memory) {
         SetConfigParam[] memory params = new SetConfigParam[](1);
-        address[] memory requiredDVNs = new address[](2);
-        if (lzDvn[0] > lzDvn[1]) {
-            requiredDVNs[0] = lzDvn[1];
-            requiredDVNs[1] = lzDvn[0];
-        } else {
-            requiredDVNs[0] = lzDvn[0];
-            requiredDVNs[1] = lzDvn[1];
-        }
-
-        UlnConfig memory ulnConfig = UlnConfig({
-            confirmations: 45,
-            requiredDVNCount: 2,
-            optionalDVNCount: 0,
-            optionalDVNThreshold: 0,
-            requiredDVNs: requiredDVNs,
-            optionalDVNs: new address[](0)
-        });
-
-        params[0] = SetConfigParam(eid, 2, abi.encode(ulnConfig));
-
-        return params;
-    }
-
-    function getDVNConfigWithBlockConfirmations(uint32 eid, address[4] memory lzDvn, uint64 numConfirmations) internal pure returns (SetConfigParam[] memory) {
-        return getDVNConfigWithBlockConfirmations(eid, [lzDvn[0], lzDvn[1]], numConfirmations);
-    }
-
-    function getDVNConfigWithBlockConfirmations(uint32 eid, address[2] memory lzDvn, uint64 numConfirmations) internal pure returns (SetConfigParam[] memory) {
-        SetConfigParam[] memory params = new SetConfigParam[](1);
-        address[] memory requiredDVNs = new address[](2);
-        if (lzDvn[0] > lzDvn[1]) {
-            requiredDVNs[0] = lzDvn[1];
-            requiredDVNs[1] = lzDvn[0];
-        } else {
-            requiredDVNs[0] = lzDvn[0];
-            requiredDVNs[1] = lzDvn[1];
-        }
-
-        UlnConfig memory ulnConfig = UlnConfig({
-            confirmations: numConfirmations,
-            requiredDVNCount: 2,
-            optionalDVNCount: 0,
-            optionalDVNThreshold: 0,
-            requiredDVNs: requiredDVNs,
-            optionalDVNs: new address[](0)
-        });
-
-        params[0] = SetConfigParam(eid, 2, abi.encode(ulnConfig));
+        params[0] = SetConfigParam(eid, 2, _getExpectedUln4(lzDvn));
 
         return params;
     }
