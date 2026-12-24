@@ -5,11 +5,12 @@
 #
 # Usage: deploy.sh <chainKey> [rpcUrl]
 #
-# Steps 1 and 3 are owner-gated and ONLY work from the deployer key. The OFT is initialized with
-# a hardcoded DEPLOYER_ADDRESS as owner and ProxyAdmin owner (01_OFTConfigure.s.sol:40,62), so a
+# Steps 2 and 3 are owner-gated and ONLY work from the deployer key. The OFT is initialized with
+# a hardcoded DEPLOYER_ADDRESS as owner and ProxyAdmin owner (01_OFTConfigure.s.sol, deployOFT), so a
 # different signer deploys the contracts fine and then reverts OwnableUnauthorizedAccount on the
 # first config call — a half-deployed chain. This script checks the device up front instead.
-# Step 2 (controller Safe) is sender-independent and anyone funded can run it.
+# Step 1 (controller Safe) is sender-independent and anyone funded can run it. It runs first because
+# step 2 hands the Safe the timelock's proposer and executor roles.
 set -euo pipefail
 
 CHAIN="${1:?usage: deploy.sh <chainKey> [rpcUrl]}"
@@ -108,7 +109,7 @@ if [ "$(printf '%s' "$LEDGER_ADDR" | lower)" != "$(printf '%s' "$DEPLOYER" | low
   cat >&2 <<MSG
 ERROR: connected Ledger is $LEDGER_ADDR, but this deploy must be signed by $DEPLOYER.
 
-Steps 1 and 3 are owner-gated on a hardcoded deployer address, so a different key would deploy
+Steps 2 and 3 are owner-gated on a hardcoded deployer address, so a different key would deploy
 the contracts and then revert on the first config call, leaving the chain half-deployed.
 
 If this device holds the deployer on another derivation path, re-run with:
@@ -141,14 +142,14 @@ run_step() {
   "$@"
 }
 
-run_step "step 1/3 — OFT deploy + config (~16 txns)" \
+run_step "step 1/3 — controller Safe (1 tx), checked before the timelock trusts it" \
+  forge script scripts/oft-deployment/DeployControllerSafe.s.sol:DeployControllerSafe \
+    --rpc-url "$RPC" "${LEDGER_ARGS[@]}" --sender "$DEPLOYER" --broadcast
+
+run_step "step 2/3 — OFT deploy + config (~16 txns)" \
   env TARGET_CHAIN="$CHAIN" forge script \
     scripts/oft-deployment/01_OFTConfigure.s.sol:DeployOFTScript \
     --rpc-url "$RPC" "${LEDGER_ARGS[@]}" --sender "$DEPLOYER" --broadcast --slow
-
-run_step "step 2/3 — controller Safe (1 tx)" \
-  forge script scripts/oft-deployment/DeployControllerSafe.s.sol:DeployControllerSafe \
-    --rpc-url "$RPC" "${LEDGER_ARGS[@]}" --sender "$DEPLOYER" --broadcast
 
 run_step "step 3/3 — ownership handoff to timelock (~5 txns)" \
   env TARGET_CHAIN="$CHAIN" forge script \
@@ -160,7 +161,7 @@ cat <<DONE
 =================== done ===================
 Deployed and handed off. Ownership, ProxyAdmin and the LZ delegate are now the timelock.
 
-Next (no Ledger needed):
+Next (no Ledger needed). Both must pass before any other chain peers with this one:
   TARGET_CHAIN=$CHAIN forge script scripts/oft-deployment/04_OFTVerification.s.sol:verifyOFT --rpc-url <rpc>
   node tools/verify-deployment.mjs --chain $CHAIN
 
