@@ -134,7 +134,7 @@ contract L2NativeMintingScript is Script, L2Constants, GnosisHelpers {
         ILayerZeroEndpointV2(BERA.L2_ENDPOINT).setConfig(
             address(syncPool),
             BERA.SEND_302,
-            LayerZeroHelpers.getDVNConfigWithBlockConfirmations(L1_EID, BERA.LZ_DVN, 10)
+            LayerZeroHelpers.getDVNConfig(L1_EID, BERA.LZ_DVN)
         );
 
         // for bera wETH is the L2 input token

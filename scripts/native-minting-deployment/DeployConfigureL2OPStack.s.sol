@@ -13,6 +13,7 @@ import "../../contracts/native-minting/EtherfiL2ExchangeRateProvider.sol";
 import "../../contracts/native-minting/l2-syncpools/L2OPStackSyncPoolETHUpgradeable.sol";
 import "../../contracts/native-minting/BucketRateLimiter.sol";
 import "../../contracts/libraries/Constants.sol";
+import "../../contracts/EtherfiOFTUpgradeable.sol";
 
 import "../../utils/L2Constants.sol";
 import "../../utils/LayerZeroHelpers.sol";
@@ -23,15 +24,9 @@ import "../../interfaces/ICreate3Deployer.sol";
 contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
     using OptionsBuilder for bytes;
 
-    bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
+    uint256 public constant MIN_SYNC_AMOUNT = 0.01 ether;
 
     ICreate3Deployer private CREATE3 = ICreate3Deployer(L2_CREATE3_DEPLOYER);
-
-    bool public skipDeployment;
-
-    // function setUp() public {
-    //     skipDeployment = vm.envBool("SKIP_DEPLOYMENT");
-    // }
 
     function getTargetChain() internal view returns (ConfigPerL2 storage) {
         string memory chain = vm.envString("TARGET_CHAIN");
@@ -59,7 +54,7 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
             type(TransparentUpgradeableProxy).creationCode,
             abi.encode(
                 impl,
-                config.L2_CONTRACT_CONTROLLER_SAFE,
+                L2_TIMELOCK,
                 abi.encodeWithSelector(EtherfiL2ExchangeRateProvider.initialize.selector, DEPLOYER_ADDRESS)
             )
         );
@@ -73,7 +68,7 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
         provider.setRateBounds(
             Constants.ETH_ADDRESS, uint128(vm.envUint("MIN_RATE")), uint128(vm.envUint("MAX_RATE"))
         );
-        provider.transferOwnership(config.L2_CONTRACT_CONTROLLER_SAFE);
+        provider.transferOwnership(L2_TIMELOCK);
 
         return proxy;
     }
@@ -88,7 +83,7 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
             type(TransparentUpgradeableProxy).creationCode,
             abi.encode(
                 impl,
-                config.L2_CONTRACT_CONTROLLER_SAFE,
+                L2_TIMELOCK,
                 abi.encodeWithSelector(BucketRateLimiter.initialize.selector, DEPLOYER_ADDRESS)
             )
         );
@@ -100,7 +95,7 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
         limiter.setCapacity(BUCKET_SIZE);
         limiter.setRefillRatePerSecond(BUCKET_REFILL_PER_SECOND);
         limiter.updateConsumer(config.L2_SYNC_POOL);
-        limiter.transferOwnership(config.L2_CONTRACT_CONTROLLER_SAFE);
+        limiter.transferOwnership(L2_TIMELOCK);
 
         return proxy;
     }
@@ -119,7 +114,7 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
             type(TransparentUpgradeableProxy).creationCode,
             abi.encode(
                 impl,
-                config.L2_CONTRACT_CONTROLLER_SAFE,
+                L2_TIMELOCK,
                 abi.encodeWithSelector(
                     L2OPStackSyncPoolETHUpgradeable.initialize.selector,
                     exchangeRateProvider,
@@ -140,14 +135,16 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
 
         syncPool.setPeer(L1_EID, LayerZeroHelpers._toBytes32(L1_SYNC_POOL));
         IOAppOptionsType3(proxy).setEnforcedOptions(getEnforcedOptions(L1_EID));
-        ILayerZeroEndpointV2(config.L2_ENDPOINT).setConfig(
-            address(syncPool),
-            config.SEND_302,
-            LayerZeroHelpers.getDVNConfigWithBlockConfirmations(L1_EID, config.LZ_DVN, 64)
-        );
+        ILayerZeroEndpointV2 endpoint = ILayerZeroEndpointV2(config.L2_ENDPOINT);
+        endpoint.setSendLibrary(proxy, L1_EID, config.SEND_302);
+        endpoint.setConfig(proxy, config.SEND_302, LayerZeroHelpers.getDVNConfig(L1_EID, config.LZ_DVN));
 
         syncPool.setL1TokenIn(Constants.ETH_ADDRESS, Constants.ETH_ADDRESS);
-        syncPool.transferOwnership(config.L2_CONTRACT_CONTROLLER_SAFE);
+        syncPool.setMinSyncAmount(Constants.ETH_ADDRESS, MIN_SYNC_AMOUNT);
+
+        // The delegate can change the DVNs and the libraries, so it moves with the ownership.
+        syncPool.setDelegate(L2_TIMELOCK);
+        syncPool.transferOwnership(L2_TIMELOCK);
 
         return proxy;
     }
@@ -172,28 +169,28 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
         return enforcedOptions;
     }
 
-    function getGrantMinterTransactions(ConfigPerL2 storage config) internal view returns (string memory) {
-        string memory txs = _getGnosisHeader(config.CHAIN_ID, config.L2_CONTRACT_CONTROLLER_SAFE);
+    /// @dev The OFT is owned by the timelock, so the Safe schedules the grant and executes it after the delay.
+    function getGrantMinterTransactions(ConfigPerL2 storage config)
+        internal
+        view
+        returns (string memory scheduleTxs, string memory executeTxs)
+    {
+        bytes memory grantMinterData = _grantMinterCalldata(config);
+        string memory header = _getGnosisHeader(config.CHAIN_ID, config.L2_CONTRACT_CONTROLLER_SAFE);
 
-        bytes memory grantMinterData = abi.encodeWithSignature("grantRole(bytes32,address)", MINTER_ROLE, config.L2_SYNC_POOL);
-        txs = string.concat(
-            txs,
-            _getGnosisTransaction(iToHex(abi.encodePacked(config.L2_OFT)), iToHex(grantMinterData), true)
-        );
-
-        return txs;
+        scheduleTxs =
+            string.concat(header, _getGnosisScheduleTransaction(L2_TIMELOCK, config.L2_OFT, grantMinterData, true));
+        executeTxs =
+            string.concat(header, _getGnosisExecuteTransaction(L2_TIMELOCK, config.L2_OFT, grantMinterData, true));
     }
 
-    function getSetMinSyncTransactions(ConfigPerL2 storage config) internal view returns (string memory) {
-        string memory txs = _getGnosisHeader(config.CHAIN_ID, config.L2_CONTRACT_CONTROLLER_SAFE);
-
-        bytes memory setMinSyncData = abi.encodeWithSignature("setMinSyncAmount(address,uint256)", Constants.ETH_ADDRESS, 0.01 ether);
-        txs = string.concat(
-            txs,
-            _getGnosisTransaction(iToHex(abi.encodePacked(config.L2_SYNC_POOL)), iToHex(setMinSyncData), true)
-        );
-
-        return txs;
+    /// @dev Older OFTs use OpenZeppelin AccessControl; newer ones use Solady EnumerableRoles, where MINTER_ROLE is 1.
+    function _grantMinterCalldata(ConfigPerL2 storage config) internal view returns (bytes memory) {
+        uint256 minterRole = EtherfiOFTUpgradeable(config.L2_OFT).MINTER_ROLE();
+        if (minterRole == 1) {
+            return abi.encodeWithSignature("setRole(address,uint256,bool)", config.L2_SYNC_POOL, minterRole, true);
+        }
+        return abi.encodeWithSignature("grantRole(bytes32,address)", bytes32(minterRole), config.L2_SYNC_POOL);
     }
 
     function testDepositAndSync(ConfigPerL2 storage config) internal {
@@ -231,17 +228,30 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
         ConfigPerL2 storage config = getTargetChain();
         console.log("Target chain:", config.NAME);
 
+        if (config.L2_SYNC_POOL.code.length == 0) {
+            vm.startBroadcast(DEPLOYER_ADDRESS);
+            address provider = deployExchangeRateProvider(config);
+            address limiter = deployBucketRateLimiter(config);
+            deploySyncPool(config, provider, limiter);
+            vm.stopBroadcast();
+        }
+
         vm.createDir("./output", true);
 
-        string memory minterPath = string.concat("./output/", config.NAME, "_L2_GrantMinter.json");
-        string memory minSyncPath = string.concat("./output/", config.NAME, "_L2_SetMinSync.json");
+        string memory schedulePath = string.concat("./output/", config.NAME, "_L2_GrantMinter_Schedule.json");
+        string memory executePath = string.concat("./output/", config.NAME, "_L2_GrantMinter_Execute.json");
 
-        vm.writeJson(getGrantMinterTransactions(config), minterPath);
-        vm.writeJson(getSetMinSyncTransactions(config), minSyncPath);
+        (string memory scheduleTxs, string memory executeTxs) = getGrantMinterTransactions(config);
+        vm.writeJson(scheduleTxs, schedulePath);
+        vm.writeJson(executeTxs, executePath);
 
         console.log("Simulating gnosis transaction bundles...");
-        executeGnosisTransactionBundle(minterPath, config.L2_CONTRACT_CONTROLLER_SAFE);
-        executeGnosisTransactionBundle(minSyncPath, config.L2_CONTRACT_CONTROLLER_SAFE);
+        executeGnosisTransactionBundle(schedulePath, config.L2_CONTRACT_CONTROLLER_SAFE);
+        uint256 scheduledAt = block.timestamp;
+        vm.warp(scheduledAt + L2_TIMELOCK_DELAY);
+        executeGnosisTransactionBundle(executePath, config.L2_CONTRACT_CONTROLLER_SAFE);
+        // Go back in time so the forked price feed is still fresh for the deposit below.
+        vm.warp(scheduledAt);
         console.log("All transaction bundles simulated successfully");
 
         testDepositAndSync(config);
