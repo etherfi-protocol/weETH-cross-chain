@@ -1,8 +1,8 @@
 # weETH OFT controls upgrade
 
 This upgrade adds incident controls to the weETH L2 OFT (`EtherfiOFTUpgradeable`) and the Ethereum
-adapter (`EtherfiOFTAdapterUpgradeable`). Every control is off after the upgrade. Governance turns
-each one on separately.
+adapter (`EtherfiOFTAdapterUpgradeable`). Every control is off after the upgrade, except the
+address zero check. Governance turns each one on separately.
 
 ## What changes
 
@@ -14,6 +14,7 @@ each one on separately.
 | Credit redirect | Sends bridged tokens meant for a blocked recipient to an escrow, so the LayerZero message still completes. Must be set before a non-Open mode, and cannot be cleared while one is on. The config points at this contract as the allowlist. | Owner | LayerZero `CreditRedirectBaseUpgradeable` 4.0.27 |
 | Per-lane rate limits | Exist today. Unchanged. | Owner | `PairwiseRateLimiter` (unchanged) |
 | Aggregate inbound cap (adapter only) | One inbound limit shared by every lane, checked next to the lane's own limit. Stored in `PairwiseRateLimiter` under key `AGGREGATE_INBOUND_EID` (0, which is no LayerZero endpoint id). | Owner, with `setInboundRateLimits` | `PairwiseRateLimiter` (unchanged), plus one call in `_credit` |
+| Address zero recipient | `quoteSend` and `send` revert with `ZeroRecipient` when the low 20 bytes of the recipient are empty. An inbound message to address zero completes without minting or releasing anything and emits `UndeliverableCredit`. | Always on | Custom, in `OFTControls` |
 | Message operator calls | `skip`, `clear`, `nilify` and `burn` call the endpoint as the OApp, so a stuck or bad packet can be handled without the timelock. | `MESSAGE_OPERATOR` | Custom, in `OFTControls` |
 | Revoke a pauser (`revokePauser`) | Removes `PAUSER` from one address. It cannot grant anything or touch another role, and it reverts with `NotPauser` when the address holds no `PAUSER`. | `UNPAUSER` | Custom, one function per role system |
 | Block a pathway (`blockPathway`) | The OApp sets its own send and receive library for one lane to LayerZero's `BlockedMessageLib`, with no grace period. Nothing new is sent or verified on that lane. There is no unblock function. | `UNPAUSER` blocks. Only the LayerZero delegate (the owner timelock) sets the libraries back. | Custom, in `OFTControls` |
@@ -104,7 +105,7 @@ six legacy-Safe chains the legacy Safe loses `UNPAUSER` with the move to Solady 
   `test_LanePause_StorageSlotIsTheSharedNamespace`) and the LayerZero allowlist and credit redirect
   namespaces.
 - With the defaults (Open mode, no credit redirect, no pause, no lane pause), `send`, `quoteSend`,
-  `quoteOFT` and `lzReceive` return the same results as before.
+  `quoteOFT` and `lzReceive` return the same results as before for every recipient except address zero.
 
 ## How it is built
 
@@ -140,8 +141,8 @@ Custom code, and why:
 - A transfer checks the sender and the recipient. It does not check a blocked spender, which can
   only move tokens whose owner approved it.
 
-Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 23,161 (1,415 to spare)
-and the adapter 21,666 (2,910 to spare).
+Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 23,353 (1,223 to spare)
+and the adapter 21,858 (2,718 to spare).
 
 OpenZeppelin moves from 5.0.1 and 5.0.2 to 5.3.0. The bump changes the bytecode of every contract
 this repo rebuilds, so rebuilding a contract this PR does not upgrade no longer reproduces its
@@ -162,6 +163,9 @@ deployed bytecode.
   OP reverts while the bridge is paused.
 - `setAllowlistMode` reverts for Blacklist or Whitelist until `setCreditRedirectConfig` sets an
   escrow. Set the config's allowlist to the OFT's own address.
+- A message to address zero that is stuck in the endpoint today can be executed by anyone after the
+  upgrade. It credits nobody. The tokens stay burned on the source L2, or locked in the adapter when
+  they were sent from Ethereum, and the adapter then holds more weETH than the L2s can redeem.
 - `MESSAGE_OPERATOR` can drop a verified packet with `clear` or `burn`. The tokens of a dropped
   inbound packet are never credited on this chain, and on the source chain they stay burned or
   locked. Grant it to a Safe.
@@ -228,7 +232,7 @@ All three read the chain from `registry/chains.json` through `TARGET_CHAIN`.
 
 ## Test
 
-Unit tests, 69 tests, no network. They include `OFTControlsAttacks.t.sol`, which tries to abuse
+Unit tests, 77 tests, no network. They include `OFTControlsAttacks.t.sol`, which tries to abuse
 each control:
 
 ```bash

@@ -19,6 +19,7 @@ import {SendParam, OFTReceipt, MessagingFee} from "@layerzerolabs/lz-evm-oapp-v2
 import {Origin} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/OAppUpgradeable.sol";
 
 import {EtherfiOFTAdapterUpgradeable} from "../contracts/EtherFiOFTAdapterUpgradeable.sol";
+import {OFTComposeMsgCodec} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/libs/OFTComposeMsgCodec.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
 import {LanePause} from "../contracts/LanePause.sol";
 import {PairwiseRateLimiter} from "../contracts/PairwiseRateLimiter.sol";
@@ -420,5 +421,63 @@ contract OFTControlsAdapterTest is Test {
     function test_Constructor_RejectsZeroBlockedLib() public {
         vm.expectRevert(OFTControls.ZeroBlockedLib.selector);
         new EtherfiOFTAdapterUpgradeable(address(weETH), address(endpoint), address(0));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // address zero recipient
+    // ---------------------------------------------------------------------------------------------
+
+    function test_ZeroRecipient_SendAndQuoteRevert() public {
+        vm.prank(user);
+        weETH.approve(address(adapter), 1 ether);
+
+        // The last value is not empty, but its low 20 bytes are, which is all an EVM destination reads.
+        bytes32[2] memory recipients = [bytes32(0), bytes32(uint256(1) << 160)];
+        for (uint256 i = 0; i < recipients.length; i++) {
+            SendParam memory param = SendParam(PEER_EID, recipients[i], 1 ether, 0, "", "", "");
+            vm.expectRevert(OFTControls.ZeroRecipient.selector);
+            adapter.quoteSend(param, false);
+
+            vm.prank(user);
+            vm.expectRevert(OFTControls.ZeroRecipient.selector);
+            adapter.send(param, MessagingFee(0, 0), user);
+        }
+        assertEq(weETH.balanceOf(user), 1000 ether);
+    }
+
+    function test_ZeroRecipient_InboundCompletesWithoutCredit() public {
+        (, uint256 receivableBefore) = adapter.getAmountCanBeReceived(PEER_EID);
+
+        vm.expectEmit(true, false, false, true, address(adapter));
+        emit OFTControls.UndeliverableCredit(PEER_EID, 25 ether);
+        _receive(address(0), 25 ether);
+
+        assertEq(weETH.balanceOf(address(adapter)), 5_000_000 ether);
+        (, uint256 receivableAfter) = adapter.getAmountCanBeReceived(PEER_EID);
+        assertEq(receivableAfter, receivableBefore, "a skipped credit used the rate limit");
+    }
+
+    function test_ZeroRecipient_ComposedInboundCompletesWithNothingToSpend() public {
+        bytes memory message =
+            abi.encodePacked(bytes32(0), uint64(25 ether / 1e12), bytes32(uint256(uint160(user))), hex"01");
+        vm.prank(address(endpoint));
+        adapter.lzReceive(Origin(PEER_EID, peer, 1), keccak256("guid"), message, address(0), "");
+
+        assertEq(weETH.balanceOf(address(adapter)), 5_000_000 ether);
+        assertEq(endpoint.lastComposeTo(), address(0));
+        bytes memory composeMsg = abi.encodePacked(bytes32(uint256(uint160(user))), hex"01");
+        assertEq(endpoint.lastComposeMessage(), OFTComposeMsgCodec.encode(1, PEER_EID, 0, composeMsg));
+    }
+
+    function test_ZeroRecipient_InboundStillStopsWhilePaused() public {
+        vm.prank(pauser);
+        adapter.setLanePaused(PEER_EID, true);
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePaused.selector, PEER_EID));
+        this.receiveExternal(address(0), 1 ether);
+
+        vm.prank(pauser);
+        adapter.pauseBridge();
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        this.receiveExternal(address(0), 1 ether);
     }
 }

@@ -15,7 +15,7 @@ import {LanePause} from "./LanePause.sol";
  * global pause stays on OpenZeppelin Pausable. Message operator calls into the endpoint (skip, clear, nilify,
  * burn) are custom, as LayerZero's messaging channel module needs a newer OApp base than these proxies run.
  * Every control is off after the upgrade: no lane is paused, the allowlist mode is Open and credit redirect
- * is disabled. All new state lives in namespaced (ERC-7201) storage.
+ * is disabled. Only the address zero recipient check is always on. All new state lives in namespaced (ERC-7201) storage.
  */
 abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, CreditRedirectBaseUpgradeable, LanePause {
     /// @dev Roles the controls need. Each concrete contract maps these to its own role system.
@@ -31,7 +31,11 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
     /// fixed in the implementation so a caller cannot pick a registered library that still verifies messages.
     address public immutable BLOCKED_LIB;
 
+    /// @notice An inbound transfer named address zero as its recipient, so nothing was minted or released.
+    event UndeliverableCredit(uint32 indexed srcEid, uint256 amountLD);
+
     error CreditRedirectNotSet();
+    error ZeroRecipient();
     error ZeroBlockedLib();
     error NotPauser(address account);
 
@@ -103,6 +107,20 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
     function burn(uint32 _srcEid, bytes32 _sender, uint64 _nonce, bytes32 _payloadHash) external {
         _checkControlRole(ControlRole.MESSAGE_OPERATOR);
         endpoint.burn(address(this), _srcEid, _sender, _nonce, _payloadHash);
+    }
+
+    /// @dev Address zero is what the destination reads when the low 20 bytes of `_to` are empty.
+    function _requireRecipient(bytes32 _to) internal pure {
+        if (uint160(uint256(_to)) == 0) revert ZeroRecipient();
+    }
+
+    /// @dev Minting or transferring to address zero reverts, which would leave the message stuck in the endpoint
+    /// for good. The credit is skipped instead: the message completes, no rate limit is used, and the tokens
+    /// stay burned or locked on the source chain.
+    function _isUndeliverable(address _to, uint256 _amountLD, uint32 _srcEid) internal returns (bool) {
+        if (_to != address(0)) return false;
+        emit UndeliverableCredit(_srcEid, _amountLD);
+        return true;
     }
 
     function _requireAllowlisted(address _user) internal view {
