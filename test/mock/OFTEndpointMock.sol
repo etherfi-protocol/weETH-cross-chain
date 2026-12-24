@@ -21,6 +21,9 @@ contract OFTEndpointMock {
     bytes public lastSendLibraryCall;
     bytes public lastReceiveLibraryCall;
 
+    address public lastComposeTo;
+    bytes public lastComposeMessage;
+
     error Unauthorized();
 
     constructor(uint32 _eid) {
@@ -38,6 +41,11 @@ contract OFTEndpointMock {
         lastDstEid = _params.dstEid;
         lastMessage = _params.message;
         return MessagingReceipt(keccak256(abi.encode(nonce, _params.message)), nonce, MessagingFee(msg.value, 0));
+    }
+
+    function sendCompose(address _to, bytes32, uint16, bytes calldata _message) external {
+        lastComposeTo = _to;
+        lastComposeMessage = _message;
     }
 
     function skip(address _oapp, uint32, bytes32, uint64) external {
