@@ -64,6 +64,13 @@
       "0x566E58ac0F2c4BCaF6De63760C56cC3f825C48f5"
     ]
   },
+  "timelock": {
+    "minDelaySeconds": 259200,
+    "l1MinDelaySeconds": 172800,
+    "guardianCancellers": [
+      "0x055a8B2B65d0aB4E0C17a0168d032464B7E97bdF"
+    ]
+  },
   "chainKeyAliases": {
     "optimism": "op",
     "ethereum": "ethereum",
