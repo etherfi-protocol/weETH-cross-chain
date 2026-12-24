@@ -28,12 +28,20 @@ interface IOwned {
     function owner() external view returns (address);
 }
 
+interface ILaneLimits {
+    function inboundRateLimits(uint32 eid) external view returns (uint256, uint256, uint256, uint256);
+}
+
 /**
  * @notice Builds the timelock batches that upgrade one weETH OFT (or the Ethereum adapter) to the OFT controls
  * implementation and hand out the new roles. Everything comes from live state, never from a static list:
  * - the timelocks are the live owners of the ProxyAdmin and of the OFT,
  * - the proposer is the first address in registry/oft-controls.json that holds PROPOSER_ROLE on that timelock,
- * - a role is granted only when the holder does not hold it now, so no call is a no-op.
+ * - a role is granted only when the holder does not hold it now, so no call is a no-op,
+ * - on Ethereum the aggregate inbound cap comes from the policy (the script fails if it is missing, empty or 0)
+ *   and is compared with the adapter's live per-lane inbound caps. It is set inside upgradeAndCall because an
+ *   unset cap (limit 0) would stop every inbound transfer, and the ProxyAdmin owner (10-day timelock) is not the
+ *   adapter owner (48 h timelock).
  *
  * Needs the implementation from DeployImpl.s.sol:
  *   TARGET_CHAIN=base OFT_CONTROLS_IMPL=0x... forge script scripts/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>
@@ -42,8 +50,7 @@ interface IOwned {
  * OFT share a timelock (every L2) the upgrade and the role calls go in one batch. When they differ (Ethereum) the
  * upgrade is one batch and the role calls are a second batch to schedule after the upgrade executes.
  *
- * GUARDIAN=0x... overrides the guardian from the policy file (for fork runs). tools/anvil-oft-controls.sh pushes
- * the bundles through the real timelocks on anvil forks and checks the result.
+ * test/OFTControlsTimelockFork.t.sol runs this script on forks and pushes the bundles through the real timelocks.
  */
 contract UpgradeBatch is Script, GnosisHelpers {
     struct Call {
@@ -67,7 +74,7 @@ contract UpgradeBatch is Script, GnosisHelpers {
     uint256 internal constant UNPAUSER = 3;
     uint256 internal constant BLACKLISTER = 4;
     uint256 internal constant WHITELISTER = 5;
-    uint256 internal constant PAUSER_UNTIL = 6;
+    uint256 internal constant MESSAGE_OPERATOR = 6;
 
     bytes32 internal constant PROPOSER_ROLE = keccak256("PROPOSER_ROLE");
     bytes32 internal constant EXECUTOR_ROLE = keccak256("EXECUTOR_ROLE");
@@ -77,7 +84,6 @@ contract UpgradeBatch is Script, GnosisHelpers {
     string internal policy;
     Call[] internal upgradeCalls;
     Call[] internal roleCalls;
-    uint256 internal pauseDuration;
 
     function run() external {
         _load();
@@ -115,7 +121,6 @@ contract UpgradeBatch is Script, GnosisHelpers {
         target.impl = vm.envAddress("OFT_CONTROLS_IMPL");
         target.adapter = keccak256(bytes(name)) == keccak256("ethereum");
         policy = vm.readFile("registry/oft-controls.json");
-        pauseDuration = vm.parseJsonUint(policy, ".pauseUntilDuration");
     }
 
     /// @dev Policy value for a role: the target's own entry wins, then the default. Empty means unset.
@@ -124,11 +129,6 @@ contract UpgradeBatch is Script, GnosisHelpers {
         string memory key = vm.keyExistsJson(policy, override_) ? override_ : string.concat(".defaults.", role);
         string memory value = vm.parseJsonString(policy, key);
         return bytes(value).length == 0 ? address(0) : vm.parseAddress(value);
-    }
-
-    function _guardian() internal view returns (address) {
-        address fromEnv = vm.envOr("GUARDIAN", address(0));
-        return fromEnv != address(0) ? fromEnv : _holder("guardian");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -148,6 +148,12 @@ contract UpgradeBatch is Script, GnosisHelpers {
         require(ok, "implementation has no endpoint()");
         (bool ok2, bytes memory ret2) = target.oft.staticcall(abi.encodeWithSignature("endpoint()"));
         require(ok2 && keccak256(ret) == keccak256(ret2), "implementation endpoint differs from the live OFT");
+
+        // blockPathway switches lanes to this library, so it must be the one the endpoint created and registered
+        (ok, ret) = target.impl.staticcall(abi.encodeWithSignature("BLOCKED_LIB()"));
+        require(ok, "implementation has no BLOCKED_LIB()");
+        (ok2, ret2) = abi.decode(ret2, (address)).staticcall(abi.encodeWithSignature("blockedLibrary()"));
+        require(ok2 && keccak256(ret) == keccak256(ret2), "implementation BLOCKED_LIB is not the endpoint's blockedLibrary");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -155,29 +161,58 @@ contract UpgradeBatch is Script, GnosisHelpers {
     // ---------------------------------------------------------------------------------------------
 
     function _buildCalls() internal {
+        bytes memory initCall = target.adapter ? _aggregateInboundInit() : bytes("");
         upgradeCalls.push(
             Call(
                 target.proxyAdmin,
-                abi.encodeWithSignature("upgradeAndCall(address,address,bytes)", target.oft, target.impl, bytes("")),
-                "ProxyAdmin.upgradeAndCall to the controls implementation"
-            )
-        );
-
-        // A guardian pause needs a duration before it works. The call is not a no-op until the new code runs.
-        roleCalls.push(
-            Call(
-                target.oft,
-                abi.encodeWithSignature("setPauseUntilDuration(uint256)", pauseDuration),
-                "setPauseUntilDuration"
+                abi.encodeWithSignature("upgradeAndCall(address,address,bytes)", target.oft, target.impl, initCall),
+                target.adapter
+                    ? "ProxyAdmin.upgradeAndCall to the controls implementation, setting the aggregate inbound cap"
+                    : "ProxyAdmin.upgradeAndCall to the controls implementation"
             )
         );
 
         _grantMinters();
         _grant(_holder("pauser"), PAUSER, keccak256("PAUSER_ROLE"), "PAUSER");
         _grant(_holder("unpauser"), UNPAUSER, keccak256("UNPAUSER_ROLE"), "UNPAUSER");
-        _grant(_guardian(), PAUSER_UNTIL, keccak256("PAUSER_UNTIL_ROLE"), "PAUSER_UNTIL (guardian)");
         _grant(_holder("blacklister"), BLACKLISTER, keccak256("BLACKLISTER_ROLE"), "BLACKLISTER");
         _grant(_holder("whitelister"), WHITELISTER, keccak256("WHITELISTER_ROLE"), "WHITELISTER");
+        _grant(_holder("messageOperator"), MESSAGE_OPERATOR, keccak256("MESSAGE_OPERATOR_ROLE"), "MESSAGE_OPERATOR");
+    }
+
+    /// @dev The aggregate cap comes from the policy and must be set: an unset cap is a limit of 0 and would stop
+    /// every inbound transfer. The script also prints the cap that would bind nothing under today's lane caps (at
+    /// least their sum, refilling at least as fast as all lanes together), read from the live adapter for every
+    /// registry lane, and says whether the policy value is below it.
+    function _aggregateInboundInit() internal view returns (bytes memory) {
+        string memory limitKey = ".chains.ethereum.aggregateInboundLimit";
+        require(vm.keyExistsJson(policy, limitKey), "registry/oft-controls.json: aggregateInboundLimit is missing");
+        string memory limitText = vm.parseJsonString(policy, limitKey);
+        require(bytes(limitText).length != 0, "registry/oft-controls.json: aggregateInboundLimit is empty");
+        uint256 cap = vm.parseUint(limitText);
+        uint256 window = vm.parseJsonUint(policy, ".chains.ethereum.aggregateInboundWindow");
+        require(cap != 0 && window != 0, "registry/oft-controls.json: aggregate inbound limit or window is 0");
+
+        string memory chains = vm.readFile("registry/chains.json");
+        string[] memory names = vm.parseJsonKeys(chains, "$");
+        uint256 sumLimits;
+        uint256 sumRefill;
+        for (uint256 i = 0; i < names.length; i++) {
+            uint32 eid = uint32(vm.parseJsonUint(chains, string.concat(".", names[i], ".L2_EID")));
+            (,, uint256 limit, uint256 laneWindow) = ILaneLimits(target.oft).inboundRateLimits(eid);
+            if (limit == 0) continue;
+            sumLimits += limit;
+            // a 0 window refills the whole limit at once, so count it as a 1 second window
+            uint256 w = laneWindow == 0 ? 1 : laneWindow;
+            sumRefill += (limit * window + w - 1) / w;
+        }
+        uint256 nonBinding = sumLimits > sumRefill ? sumLimits : sumRefill;
+        console.log("aggregate inbound cap from policy (wei)", cap);
+        console.log("  window (s)", window);
+        console.log("  sum of live lane caps (wei)", sumLimits);
+        console.log("  cap that binds nothing today (wei)", nonBinding);
+        if (cap < nonBinding) console.log("  NOTE: the policy cap is below that, so it can bind under today's lane caps");
+        return abi.encodeWithSignature("initializeAggregateInboundLimit(uint256,uint256)", cap, window);
     }
 
     function _grant(address holder, uint256 id, bytes32 ozRole, string memory label) internal {

@@ -4,16 +4,24 @@ pragma solidity ^0.8.22;
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {
+    ITransparentUpgradeableProxy,
+    TransparentUpgradeableProxy
+} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
+import {ICreditRedirect} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
 import {SendParam, OFTReceipt, MessagingFee} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 import {Origin} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/OAppUpgradeable.sol";
 
 import {EtherfiOFTAdapterUpgradeable} from "../contracts/EtherFiOFTAdapterUpgradeable.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
+import {LanePause} from "../contracts/LanePause.sol";
 import {PairwiseRateLimiter} from "../contracts/PairwiseRateLimiter.sol";
-import {PausableUntil} from "../contracts/PausableUntil.sol";
 import {OFTEndpointMock} from "./mock/OFTEndpointMock.sol";
 
 contract TestWeETH is ERC20 {
@@ -26,20 +34,24 @@ contract TestWeETH is ERC20 {
 
 contract OFTControlsAdapterTest is Test {
     uint32 constant PEER_EID = 30184;
+    uint32 constant PEER2_EID = 30111;
+    uint256 constant AGGREGATE_LIMIT = 1_500_000 ether;
     uint256 constant LIMIT = 1_000_000 ether;
     uint256 constant WINDOW = 1 days;
 
     OFTEndpointMock endpoint;
     TestWeETH weETH;
     EtherfiOFTAdapterUpgradeable adapter;
+    EtherfiOFTAdapterUpgradeable impl;
+    ProxyAdmin proxyAdmin;
 
     address owner = makeAddr("owner");
     address pauser = makeAddr("pauser");
     address unpauser = makeAddr("unpauser");
-    address guardian = makeAddr("guardian");
+    address messageOperator = makeAddr("messageOperator");
     address blacklister = makeAddr("blacklister");
-    address feeDeposit = makeAddr("feeDeposit");
     address escrow = makeAddr("escrow");
+    address blockedLib = makeAddr("blockedLib");
     address user = makeAddr("user");
     address user2 = makeAddr("user2");
     bytes32 peer = bytes32(uint256(uint160(makeAddr("peer"))));
@@ -48,29 +60,42 @@ contract OFTControlsAdapterTest is Test {
         vm.warp(1_800_000_000);
         endpoint = new OFTEndpointMock(30101);
         weETH = new TestWeETH();
-        EtherfiOFTAdapterUpgradeable impl = new EtherfiOFTAdapterUpgradeable(address(weETH), address(endpoint));
-        adapter = EtherfiOFTAdapterUpgradeable(address(new ERC1967Proxy(
+        impl = new EtherfiOFTAdapterUpgradeable(address(weETH), address(endpoint), blockedLib);
+        adapter = _deployWithoutAggregate();
+        proxyAdmin = ProxyAdmin(address(uint160(uint256(vm.load(address(adapter), ERC1967Utils.ADMIN_SLOT)))));
+        // same path as the upgrade batch: ProxyAdmin.upgradeAndCall sets the aggregate cap atomically
+        vm.prank(owner);
+        proxyAdmin.upgradeAndCall(
+            ITransparentUpgradeableProxy(address(adapter)),
             address(impl),
-            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initialize, (owner, owner))
-        )));
+            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initializeAggregateInboundLimit, (AGGREGATE_LIMIT, WINDOW))
+        );
 
-        PairwiseRateLimiter.RateLimitConfig[] memory limits = new PairwiseRateLimiter.RateLimitConfig[](1);
+        PairwiseRateLimiter.RateLimitConfig[] memory limits = new PairwiseRateLimiter.RateLimitConfig[](2);
         limits[0] = PairwiseRateLimiter.RateLimitConfig(PEER_EID, LIMIT, WINDOW);
+        limits[1] = PairwiseRateLimiter.RateLimitConfig(PEER2_EID, LIMIT, WINDOW);
 
         vm.startPrank(owner);
-        adapter.setFeeDeposit(feeDeposit);
-        adapter.setPauseUntilDuration(1 days);
         adapter.setPeer(PEER_EID, peer);
+        adapter.setPeer(PEER2_EID, peer);
         adapter.setOutboundRateLimits(limits);
         adapter.setInboundRateLimits(limits);
         adapter.grantRole(adapter.PAUSER_ROLE(), pauser);
         adapter.grantRole(adapter.UNPAUSER_ROLE(), unpauser);
-        adapter.grantRole(adapter.PAUSER_UNTIL_ROLE(), guardian);
         adapter.grantRole(adapter.BLACKLISTER_ROLE(), blacklister);
+        adapter.grantRole(adapter.MESSAGE_OPERATOR_ROLE(), messageOperator);
         vm.stopPrank();
 
         weETH.mint(user, 1000 ether);
-        weETH.mint(address(adapter), 500 ether); // already locked from earlier sends
+        weETH.mint(address(adapter), 5_000_000 ether); // already locked from earlier sends
+    }
+
+    function _deployWithoutAggregate() internal returns (EtherfiOFTAdapterUpgradeable) {
+        return EtherfiOFTAdapterUpgradeable(address(new TransparentUpgradeableProxy(
+            address(impl),
+            owner,
+            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initialize, (owner, owner))
+        )));
     }
 
     function _send(address from, uint256 amount, uint256 minAmount) internal returns (OFTReceipt memory receipt) {
@@ -88,7 +113,11 @@ contract OFTControlsAdapterTest is Test {
     }
 
     function _receive(address to, uint256 amountLD) internal {
-        Origin memory origin = Origin(PEER_EID, peer, 1);
+        _receiveFrom(PEER_EID, to, amountLD);
+    }
+
+    function _receiveFrom(uint32 srcEid, address to, uint256 amountLD) internal {
+        Origin memory origin = Origin(srcEid, peer, 1);
         bytes memory message = abi.encodePacked(bytes32(uint256(uint160(to))), uint64(amountLD / 1e12));
         vm.prank(address(endpoint));
         adapter.lzReceive(origin, keccak256("guid"), message, address(0), "");
@@ -98,9 +127,13 @@ contract OFTControlsAdapterTest is Test {
         _receive(to, amount);
     }
 
+    function receiveFromExternal(uint32 srcEid, address to, uint256 amount) external {
+        _receiveFrom(srcEid, to, amount);
+    }
+
     function _enableBlacklistMode() internal {
         vm.startPrank(owner);
-        adapter.setEscrow(escrow);
+        adapter.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(adapter), escrow));
         adapter.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
         vm.stopPrank();
     }
@@ -115,30 +148,142 @@ contract OFTControlsAdapterTest is Test {
     function test_Defaults_LockAndUnlock() public {
         OFTReceipt memory receipt = _send(user, 100 ether, 100 ether);
         assertEq(receipt.amountReceivedLD, 100 ether);
-        assertEq(weETH.balanceOf(address(adapter)), 600 ether);
+        assertEq(weETH.balanceOf(address(adapter)), 5_000_100 ether);
 
         _receive(user2, 40 ether);
         assertEq(weETH.balanceOf(user2), 40 ether);
-        assertEq(weETH.balanceOf(address(adapter)), 560 ether);
+        assertEq(weETH.balanceOf(address(adapter)), 5_000_060 ether);
     }
 
-    function test_Fee_StaysLockedMinusFee() public {
+    // ---------------------------------------------------------------------------------------------
+    // aggregate inbound cap
+    // ---------------------------------------------------------------------------------------------
+
+    function test_Aggregate_SetByUpgradeAndCall() public view {
+        (,, uint256 limit, uint256 window) = adapter.inboundRateLimits(adapter.AGGREGATE_INBOUND_EID());
+        assertEq(limit, AGGREGATE_LIMIT);
+        assertEq(window, WINDOW);
+    }
+
+    function test_Aggregate_SharedAcrossLanes() public {
+        // each lane allows 1M, the shared cap 1.5M: the second lane only gets what the first left
+        _receiveFrom(PEER_EID, user2, LIMIT);
+        vm.expectRevert(PairwiseRateLimiter.InboundRateLimitExceeded.selector);
+        this.receiveFromExternal(PEER2_EID, user2, LIMIT);
+        _receiveFrom(PEER2_EID, user2, AGGREGATE_LIMIT - LIMIT);
+        assertEq(weETH.balanceOf(user2), AGGREGATE_LIMIT);
+
+        // and frees up as the window decays
+        vm.warp(block.timestamp + WINDOW);
+        _receiveFrom(PEER2_EID, user2, LIMIT);
+    }
+
+    function test_Aggregate_DoesNotLimitOutbound() public {
+        PairwiseRateLimiter.RateLimitConfig[] memory limits = new PairwiseRateLimiter.RateLimitConfig[](1);
+        limits[0] = PairwiseRateLimiter.RateLimitConfig(adapter.AGGREGATE_INBOUND_EID(), 1 ether, WINDOW);
         vm.prank(owner);
-        adapter.setDefaultFeeBps(50);
-
-        OFTReceipt memory receipt = _send(user, 100 ether, 99 ether);
-        assertEq(receipt.amountReceivedLD, 99.5 ether);
-        assertEq(weETH.balanceOf(feeDeposit), 0.5 ether);
-        // what stays locked matches what the destination mints
-        assertEq(weETH.balanceOf(address(adapter)), 500 ether + 99.5 ether);
+        adapter.setInboundRateLimits(limits);
+        weETH.mint(user, 10 ether);
+        _send(user, 10 ether, 10 ether);
+        vm.expectRevert(PairwiseRateLimiter.InboundRateLimitExceeded.selector);
+        this.receiveExternal(user2, 2 ether);
     }
 
-    function test_Fee_SlippageProtectionTrips() public {
+    function test_Aggregate_UnsetBlocksInbound() public {
+        // why the batch sets the cap inside upgradeAndCall: an unset cap is a limit of 0
+        EtherfiOFTAdapterUpgradeable fresh = _deployWithoutAggregate();
+        PairwiseRateLimiter.RateLimitConfig[] memory limits = new PairwiseRateLimiter.RateLimitConfig[](1);
+        limits[0] = PairwiseRateLimiter.RateLimitConfig(PEER_EID, LIMIT, WINDOW);
+        vm.startPrank(owner);
+        fresh.setPeer(PEER_EID, peer);
+        fresh.setInboundRateLimits(limits);
+        vm.stopPrank();
+        adapter = fresh;
+        vm.expectRevert(PairwiseRateLimiter.InboundRateLimitExceeded.selector);
+        this.receiveExternal(user2, 1 ether);
+    }
+
+    function test_Aggregate_InitializerOnlyFromProxyAdminAndOnce() public {
+        EtherfiOFTAdapterUpgradeable fresh = _deployWithoutAggregate();
         vm.prank(owner);
-        adapter.setDefaultFeeBps(50);
-        vm.expectRevert();
-        adapter.quoteSend(SendParam(PEER_EID, bytes32(uint256(1)), 100 ether, 100 ether, "", "", ""), false);
+        vm.expectRevert(EtherfiOFTAdapterUpgradeable.NotProxyAdmin.selector);
+        fresh.initializeAggregateInboundLimit(1, 1);
+
+        vm.prank(owner);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        proxyAdmin.upgradeAndCall(
+            ITransparentUpgradeableProxy(address(adapter)),
+            address(impl),
+            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initializeAggregateInboundLimit, (1, 1))
+        );
     }
+
+    function test_Aggregate_InitializerRefusesEmptyValues() public {
+        EtherfiOFTAdapterUpgradeable fresh = _deployWithoutAggregate();
+        ProxyAdmin freshAdmin = ProxyAdmin(address(uint160(uint256(vm.load(address(fresh), ERC1967Utils.ADMIN_SLOT)))));
+        vm.startPrank(owner);
+        vm.expectRevert(EtherfiOFTAdapterUpgradeable.EmptyAggregateInboundLimit.selector);
+        freshAdmin.upgradeAndCall(
+            ITransparentUpgradeableProxy(address(fresh)),
+            address(impl),
+            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initializeAggregateInboundLimit, (0, WINDOW))
+        );
+        vm.expectRevert(EtherfiOFTAdapterUpgradeable.EmptyAggregateInboundLimit.selector);
+        freshAdmin.upgradeAndCall(
+            ITransparentUpgradeableProxy(address(fresh)),
+            address(impl),
+            abi.encodeCall(EtherfiOFTAdapterUpgradeable.initializeAggregateInboundLimit, (AGGREGATE_LIMIT, 0))
+        );
+        vm.stopPrank();
+    }
+
+    function _key0() internal view returns (bytes32 inbound, bytes32 outbound) {
+        uint32 key = adapter.AGGREGATE_INBOUND_EID();
+        (uint256 a, uint256 b, uint256 c, uint256 d) = adapter.inboundRateLimits(key);
+        inbound = keccak256(abi.encode(a, b, c, d));
+        (a, b, c, d) = adapter.outboundRateLimits(key);
+        outbound = keccak256(abi.encode(a, b, c, d));
+    }
+
+    function test_Aggregate_LaneSettersNeverTouchKeyZero() public {
+        (bytes32 inBefore, bytes32 outBefore) = _key0();
+        PairwiseRateLimiter.RateLimitConfig[] memory limits = new PairwiseRateLimiter.RateLimitConfig[](2);
+        limits[0] = PairwiseRateLimiter.RateLimitConfig(PEER_EID, 7 ether, 1 hours);
+        limits[1] = PairwiseRateLimiter.RateLimitConfig(30999, 7 ether, 1 hours);
+        vm.startPrank(owner);
+        adapter.setInboundRateLimits(limits);
+        adapter.setOutboundRateLimits(limits);
+        vm.stopPrank();
+        (bytes32 inAfter, bytes32 outAfter) = _key0();
+        assertEq(inAfter, inBefore, "lane setter changed the aggregate inbound bucket");
+        assertEq(outAfter, outBefore, "lane setter changed outbound key 0");
+    }
+
+    function test_Aggregate_OutboundKeyZeroIsNeverConsulted() public {
+        // outbound key 0 has no limit, which would block any amount if something checked it
+        (,, uint256 outboundKeyZeroLimit, ) = adapter.outboundRateLimits(adapter.AGGREGATE_INBOUND_EID());
+        assertEq(outboundKeyZeroLimit, 0);
+        (bytes32 inBefore, bytes32 outBefore) = _key0();
+        _send(user, 10 ether, 10 ether);
+        (bytes32 inAfter, bytes32 outAfter) = _key0();
+        assertEq(inAfter, inBefore, "a send touched the aggregate inbound bucket");
+        assertEq(outAfter, outBefore, "a send touched outbound key 0");
+    }
+
+    function test_Aggregate_LaneCheckOnlyMovesItsOwnLaneAndTheAggregate() public {
+        uint32 key = adapter.AGGREGATE_INBOUND_EID();
+        _receiveFrom(PEER_EID, user2, 3 ether);
+        (uint256 laneInFlight, ) = adapter.getAmountCanBeReceived(PEER_EID);
+        (uint256 otherInFlight, ) = adapter.getAmountCanBeReceived(PEER2_EID);
+        (uint256 aggregateInFlight, ) = adapter.getAmountCanBeReceived(key);
+        assertEq(laneInFlight, 3 ether);
+        assertEq(otherInFlight, 0);
+        assertEq(aggregateInFlight, 3 ether);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // allowlist, roles and pauses
+    // ---------------------------------------------------------------------------------------------
 
     function test_Blacklist_SenderCannotBridge() public {
         _enableBlacklistMode();
@@ -164,27 +309,6 @@ contract OFTControlsAdapterTest is Test {
         adapter.setBlacklisted(params);
     }
 
-    function test_PauseUntil_StopsBridgeThenExpires() public {
-        vm.prank(guardian);
-        adapter.pauseBridgeUntil();
-        uint256 until = adapter.pausedUntil();
-
-        vm.expectRevert(abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, until));
-        this.sendExternal(user, 1 ether);
-        vm.expectRevert(abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, until));
-        this.receiveExternal(user2, 1 ether);
-
-        vm.warp(until + 1);
-        _send(user, 1 ether, 1 ether);
-    }
-
-    function test_PauseUntil_GuardianCannotUseIndefinitePause() public {
-        bytes32 role = adapter.PAUSER_ROLE();
-        vm.prank(guardian);
-        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, guardian, role));
-        adapter.pauseBridge();
-    }
-
     function test_GlobalPause_StillWorks() public {
         vm.prank(pauser);
         adapter.pauseBridge();
@@ -199,9 +323,9 @@ contract OFTControlsAdapterTest is Test {
         vm.prank(pauser);
         adapter.setLanePaused(PEER_EID, true);
 
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.LanePaused.selector, PEER_EID));
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePaused.selector, PEER_EID));
         this.sendExternal(user, 1 ether);
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.LanePaused.selector, PEER_EID));
+        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePaused.selector, PEER_EID));
         this.receiveExternal(user2, 1 ether);
 
         vm.prank(unpauser);
@@ -209,4 +333,92 @@ contract OFTControlsAdapterTest is Test {
         _send(user, 1 ether, 1 ether);
     }
 
+    function test_MessageOperator_OnlyRoleHolder() public {
+        bytes32 role = adapter.MESSAGE_OPERATOR_ROLE();
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, owner, role));
+        adapter.skip(PEER_EID, peer, 1);
+
+        vm.prank(messageOperator);
+        adapter.skip(PEER_EID, peer, 1);
+        assertEq(endpoint.lastChannelCall(), abi.encodeCall(OFTEndpointMock.skip, (address(adapter), PEER_EID, peer, 1)));
+    }
+
+    function test_RevokePauser_RemovesPauserOnly() public {
+        bytes32 pauserRole = adapter.PAUSER_ROLE();
+        address other = makeAddr("otherPauser");
+        vm.startPrank(owner);
+        adapter.grantRole(pauserRole, other);
+        adapter.grantRole(adapter.BLACKLISTER_ROLE(), pauser);
+        vm.stopPrank();
+
+        vm.prank(unpauser);
+        vm.expectEmit(address(adapter));
+        emit IAccessControl.RoleRevoked(pauserRole, pauser, unpauser);
+        adapter.revokePauser(pauser);
+
+        assertFalse(adapter.hasRole(pauserRole, pauser), "pauser kept PAUSER");
+        assertTrue(adapter.hasRole(adapter.BLACKLISTER_ROLE(), pauser), "other role of the revoked account");
+        assertTrue(adapter.hasRole(pauserRole, other), "other pauser");
+        assertTrue(adapter.hasRole(adapter.UNPAUSER_ROLE(), unpauser), "unpauser");
+        assertTrue(adapter.hasRole(adapter.BLACKLISTER_ROLE(), blacklister), "blacklister");
+        assertTrue(adapter.hasRole(adapter.MESSAGE_OPERATOR_ROLE(), messageOperator), "message operator");
+        assertTrue(adapter.hasRole(adapter.DEFAULT_ADMIN_ROLE(), owner), "admin");
+
+        vm.startPrank(pauser);
+        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, pauser, pauserRole));
+        adapter.pauseBridge();
+        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, pauser, pauserRole));
+        adapter.setLanePaused(PEER_EID, true);
+        vm.stopPrank();
+    }
+
+    function test_RevokePauser_NonPauserReverts() public {
+        vm.prank(unpauser);
+        vm.expectRevert(abi.encodeWithSelector(OFTControls.NotPauser.selector, user));
+        adapter.revokePauser(user);
+    }
+
+    function test_RevokePauser_OnlyUnpauser() public {
+        bytes32 role = adapter.UNPAUSER_ROLE();
+        address[4] memory callers = [pauser, owner, blacklister, user];
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, callers[i], role));
+            adapter.revokePauser(pauser);
+        }
+        assertTrue(adapter.hasRole(adapter.PAUSER_ROLE(), pauser));
+    }
+
+    function test_BlockPathway_SetsBlockedLibAsTheOApp() public {
+        assertEq(adapter.BLOCKED_LIB(), blockedLib);
+        vm.prank(unpauser);
+        adapter.blockPathway(PEER_EID);
+        assertEq(
+            endpoint.lastSendLibraryCall(),
+            abi.encodeWithSignature("setSendLibrary(address,uint32,address)", address(adapter), PEER_EID, blockedLib)
+        );
+        assertEq(
+            endpoint.lastReceiveLibraryCall(),
+            abi.encodeWithSignature(
+                "setReceiveLibrary(address,uint32,address,uint256)", address(adapter), PEER_EID, blockedLib, 0
+            )
+        );
+    }
+
+    function test_BlockPathway_OnlyUnpauser() public {
+        bytes32 role = adapter.UNPAUSER_ROLE();
+        address[4] memory callers = [pauser, owner, messageOperator, user];
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, callers[i], role));
+            adapter.blockPathway(PEER_EID);
+        }
+        assertEq(endpoint.lastSendLibraryCall().length, 0);
+    }
+
+    function test_Constructor_RejectsZeroBlockedLib() public {
+        vm.expectRevert(OFTControls.ZeroBlockedLib.selector);
+        new EtherfiOFTAdapterUpgradeable(address(weETH), address(endpoint), address(0));
+    }
 }

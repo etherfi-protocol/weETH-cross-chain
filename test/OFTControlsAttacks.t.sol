@@ -2,6 +2,9 @@
 pragma solidity ^0.8.22;
 
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
+import {ICreditRedirect} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
+import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
+import {Origin} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/OAppUpgradeable.sol";
 import {EnumerableRoles} from "solady/src/auth/EnumerableRoles.sol";
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {SendParam, OFTReceipt} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
@@ -9,7 +12,6 @@ import {SendParam, OFTReceipt} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upg
 import {EtherfiOFTUpgradeable} from "../contracts/EtherfiOFTUpgradeable.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
 import {PairwiseRateLimiter} from "../contracts/PairwiseRateLimiter.sol";
-import {PausableUntil} from "../contracts/PausableUntil.sol";
 import {OFTControlsL2Base} from "./base/OFTControlsL2Base.sol";
 
 /// @notice Tries to abuse each new control. Every test is an attack that must fail or stay bounded.
@@ -33,20 +35,19 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
 
     /// @dev One entry per privileged function a stranger must never reach.
     function _privilegedCalls() internal view returns (bytes[] memory calls) {
-        calls = new bytes[](21);
+        calls = new bytes[](20);
         uint256 n;
-        calls[n++] = abi.encodeCall(OFTControls.pauseBridgeUntil, ());
-        calls[n++] = abi.encodeCall(OFTControls.unpauseBridgeUntil, ());
-        calls[n++] = abi.encodeCall(OFTControls.setPauseUntilDuration, (3 days));
         calls[n++] = abi.encodeCall(OFTControls.setLanePaused, (PEER_EID, true));
         calls[n++] = abi.encodeCall(OFTControls.setAllowlistMode, (IAllowlist.AllowlistMode.Whitelist));
         calls[n++] = abi.encodeCall(OFTControls.setBlacklisted, (_setParams(user, true)));
         calls[n++] = abi.encodeCall(OFTControls.setWhitelisted, (_setParams(attacker, true)));
-        calls[n++] = abi.encodeCall(OFTControls.setEscrow, (attacker));
-        calls[n++] = abi.encodeCall(OFTControls.setFeeDeposit, (attacker));
-        calls[n++] = abi.encodeCall(OFTControls.setDefaultFeeBps, (100));
-        calls[n++] = abi.encodeCall(OFTControls.setFeeBps, (PEER_EID, 100, true));
-        calls[n++] = abi.encodeCall(EtherfiOFTUpgradeable.recoverFunds, (user, attacker, 1 ether));
+        calls[n++] = abi.encodeCall(
+            OFTControls.setCreditRedirectConfig, (ICreditRedirect.CreditRedirectConfig(address(oft), attacker))
+        );
+        calls[n++] = abi.encodeCall(OFTControls.skip, (PEER_EID, peer, 1));
+        calls[n++] = abi.encodeCall(OFTControls.clear, (Origin(PEER_EID, peer, 1), bytes32(0), ""));
+        calls[n++] = abi.encodeCall(OFTControls.nilify, (PEER_EID, peer, 1, bytes32(0)));
+        calls[n++] = abi.encodeCall(OFTControls.burn, (PEER_EID, peer, 1, bytes32(0)));
         calls[n++] = abi.encodeCall(EtherfiOFTUpgradeable.mint, (attacker, 1 ether));
         calls[n++] = abi.encodeCall(EtherfiOFTUpgradeable.pauseBridge, ());
         calls[n++] = abi.encodeCall(EtherfiOFTUpgradeable.unpauseBridge, ());
@@ -74,20 +75,28 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
         assertFalse(ok, "blacklister whitelisted");
         (ok, ) = address(oft).call(abi.encodeCall(OFTControls.setLanePaused, (PEER_EID, true)));
         assertFalse(ok, "blacklister paused a lane");
-        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.setFeeBps, (PEER_EID, 1, true)));
-        assertFalse(ok, "blacklister set a fee");
+        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.skip, (PEER_EID, peer, 1)));
+        assertFalse(ok, "blacklister skipped a message");
         (ok, ) = address(oft).call(abi.encodeCall(EnumerableRoles.setRole, (blacklister, 1, true)));
         assertFalse(ok, "blacklister granted itself a role");
         vm.stopPrank();
 
-        // guardian cannot unpause, blacklist, or move lanes
-        vm.startPrank(guardian);
-        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.unpauseBridgeUntil, ()));
-        assertFalse(ok, "guardian unpaused");
+        // message operator cannot pause, unpause, blacklist, or move lanes
+        vm.startPrank(messageOperator);
+        (ok, ) = address(oft).call(abi.encodeCall(EtherfiOFTUpgradeable.pauseBridge, ()));
+        assertFalse(ok, "message operator paused");
         (ok, ) = address(oft).call(abi.encodeCall(OFTControls.setBlacklisted, (_setParams(user, true))));
-        assertFalse(ok, "guardian blacklisted");
-        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.setLanePaused, (PEER_EID, false)));
-        assertFalse(ok, "guardian touched a lane");
+        assertFalse(ok, "message operator blacklisted");
+        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.setLanePaused, (PEER_EID, true)));
+        assertFalse(ok, "message operator paused a lane");
+        vm.stopPrank();
+
+        // pauser cannot unpause or skip messages
+        vm.startPrank(pauser);
+        (ok, ) = address(oft).call(abi.encodeCall(EtherfiOFTUpgradeable.unpauseBridge, ()));
+        assertFalse(ok, "pauser unpaused");
+        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.skip, (PEER_EID, peer, 1)));
+        assertFalse(ok, "pauser skipped a message");
         vm.stopPrank();
 
         // whitelister cannot blacklist
@@ -97,7 +106,7 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
     }
 
     function test_ImplementationCannotBeInitialized() public {
-        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint));
+        EtherfiOFTUpgradeable impl = new EtherfiOFTUpgradeable(address(endpoint), makeAddr("blockedLib"));
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         impl.initialize("x", "x", attacker);
     }
@@ -109,119 +118,28 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // guardian pause
+    // pauses and credit redirect
     // ---------------------------------------------------------------------------------------------
 
-    function test_Guardian_CannotExtendAnActivePause() public {
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
-        uint256 until = oft.pausedUntil();
-        vm.warp(block.timestamp + 12 hours);
-        vm.prank(guardian);
-        vm.expectRevert(abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, until));
-        oft.pauseBridgeUntil();
-        assertEq(oft.pausedUntil(), until);
-    }
-
-    function test_Guardian_PauseNeverOutlivesTheConfiguredDuration() public {
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
-        vm.warp(oft.pausedUntil() + 1);
-        // the bridge works again with no action from anyone
-        _send(user, 1 ether, 1 ether);
-    }
-
-    /// @dev The cooldown is per address. Two guardian holders can pause back to back, so grant the role to one Safe.
-    function test_Known_SecondGuardianCanRepauseAtExpiry() public {
-        address guardian2 = makeAddr("guardian2");
-        vm.prank(owner);
-        oft.setRole(guardian2, PAUSER_UNTIL_ROLE, true);
-
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
-        vm.warp(oft.pausedUntil() + 1);
-        vm.prank(guardian2);
-        oft.pauseBridgeUntil();
-        assertGt(oft.pausedUntil(), block.timestamp);
-
-        // one address alone is locked out by its own cooldown...
-        uint256 until = oft.pausedUntil();
-        vm.prank(guardian2);
-        vm.expectRevert(abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, until));
-        oft.pauseBridgeUntil();
-
-        // ...but two holders keep taking turns, so only the UNPAUSER role ends the chain
-        vm.warp(oft.pausedUntil() + 1);
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
-        assertGt(oft.pausedUntil(), block.timestamp);
-        vm.prank(unpauser);
-        oft.unpauseBridgeUntil();
-        _send(user, 1 ether, 1 ether);
-    }
-
-    function test_Pauses_DoNotFreezeTokenTransfersOrMinting() public {
-        vm.prank(guardian);
-        oft.pauseBridgeUntil();
+    function test_GlobalPause_StopsMintButNotTransfers() public {
         vm.prank(pauser);
         oft.pauseBridge();
         vm.prank(user);
         oft.transfer(user2, 1 ether);
         vm.prank(minter);
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
         oft.mint(user2, 1 ether);
-        assertEq(oft.balanceOf(user2), 2 ether);
+        assertEq(oft.balanceOf(user2), 1 ether);
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // fee
-    // ---------------------------------------------------------------------------------------------
-
-    function testFuzz_Fee_AccountingAlwaysBalances(uint96 rawAmount, uint16 rawBps) public {
-        uint256 amount = bound(uint256(rawAmount), 1e12, 900 ether);
-        uint16 bps = uint16(bound(uint256(rawBps), 0, 100));
-        vm.prank(owner);
-        oft.setDefaultFeeBps(bps);
-        uint256 supplyBefore = oft.totalSupply();
-
-        OFTReceipt memory receipt = _send(user, amount, 0);
-        uint256 fee = oft.balanceOf(feeDeposit);
-
-        assertEq(receipt.amountSentLD, receipt.amountReceivedLD + fee, "sent != received + fee");
-        assertEq(receipt.amountReceivedLD % 1e12, 0, "received has dust");
-        assertGe(fee, (receipt.amountSentLD * bps) / 10_000, "fee below the configured rate");
-        assertLe(fee, (receipt.amountSentLD * bps) / 10_000 + 1e12, "fee above rate plus one dust unit");
-        assertEq(supplyBefore - oft.totalSupply(), receipt.amountReceivedLD, "supply must drop by what the peer mints");
+    function test_GlobalPause_StopsInbound() public {
+        vm.prank(pauser);
+        oft.pauseBridge();
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        this.receiveExternal(user2, 1 ether);
     }
 
-    function testFuzz_Fee_NeverAboveCap(uint16 bps) public {
-        vm.assume(bps > 100);
-        vm.startPrank(owner);
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.FeeTooHigh.selector, bps));
-        oft.setDefaultFeeBps(bps);
-        vm.expectRevert(abi.encodeWithSelector(OFTControls.FeeTooHigh.selector, bps));
-        oft.setFeeBps(PEER_EID, bps, true);
-        vm.stopPrank();
-    }
-
-    function test_Fee_RateLimitCountsTheFullAmount() public {
-        vm.prank(owner);
-        oft.setDefaultFeeBps(100);
-        vm.prank(minter);
-        oft.mint(user, LIMIT);
-        vm.expectRevert(PairwiseRateLimiter.OutboundRateLimitExceeded.selector);
-        this.sendExternal(user, LIMIT + 1 ether);
-    }
-
-    function test_Fee_BlockedFeeDepositCannotStopBridging() public {
-        vm.prank(owner);
-        oft.setDefaultFeeBps(50);
-        _enableBlacklistMode();
-        _blacklist(feeDeposit);
-        _send(user, 10 ether, 0);
-        assertEq(oft.balanceOf(feeDeposit), 0.05 ether);
-    }
-
-    function test_Fee_BlockedEscrowCannotStopInbound() public {
+    function test_Redirect_BlockedEscrowCannotStopInbound() public {
         _enableBlacklistMode();
         _blacklist(escrow);
         _blacklist(user2);
@@ -279,7 +197,7 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
 
     function test_Evasion_WhitelistModeBlocksEveryoneNotListed() public {
         vm.startPrank(owner);
-        oft.setEscrow(escrow);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(oft), escrow));
         oft.setAllowlistMode(IAllowlist.AllowlistMode.Whitelist);
         vm.stopPrank();
 
@@ -303,60 +221,11 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // recoverFunds
-    // ---------------------------------------------------------------------------------------------
-
-    function test_Recover_CannotTouchAnUnlistedHolderInAnyMode() public {
-        // Open
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(EtherfiOFTUpgradeable.CannotRecoverFrom.selector, user));
-        oft.recoverFunds(user, owner, 1 ether);
-
-        // Blacklist, holder not listed
-        _enableBlacklistMode();
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(EtherfiOFTUpgradeable.CannotRecoverFrom.selector, user));
-        oft.recoverFunds(user, owner, 1 ether);
-    }
-
-    function test_Recover_CannotBurnOrOverdraw() public {
-        _enableBlacklistMode();
-        _blacklist(user);
-        vm.startPrank(owner);
-        vm.expectRevert();
-        oft.recoverFunds(user, address(0), 1 ether);
-        vm.expectRevert();
-        oft.recoverFunds(user, owner, 1001 ether);
-        vm.stopPrank();
-        assertEq(oft.totalSupply(), 1000 ether);
-    }
-
-    function test_Recover_StopsOnceTheHolderIsCleared() public {
-        _enableBlacklistMode();
-        _blacklist(user);
-        vm.prank(blacklister);
-        oft.setBlacklisted(_setParams(user, false));
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(EtherfiOFTUpgradeable.CannotRecoverFrom.selector, user));
-        oft.recoverFunds(user, owner, 1 ether);
-    }
-
-    function test_Recover_BlacklisterCannotRecover() public {
-        _enableBlacklistMode();
-        _blacklist(user);
-        vm.prank(blacklister);
-        vm.expectRevert();
-        oft.recoverFunds(user, blacklister, 1 ether);
-    }
-
-    // ---------------------------------------------------------------------------------------------
     // supply
     // ---------------------------------------------------------------------------------------------
 
-    /// @dev Random sends and receives, with a fee and a blocked recipient, never create or lose supply.
-    function testFuzz_Supply_FollowsWhatThePeerMints(uint96[6] memory amounts, uint8[6] memory ops, uint16 rawBps) public {
-        vm.prank(owner);
-        oft.setDefaultFeeBps(uint16(bound(uint256(rawBps), 0, 100)));
+    /// @dev Random sends and receives, with a blocked recipient, never create or lose supply.
+    function testFuzz_Supply_FollowsWhatThePeerMints(uint96[6] memory amounts, uint8[6] memory ops) public {
         _enableBlacklistMode();
         _blacklist(user2);
 

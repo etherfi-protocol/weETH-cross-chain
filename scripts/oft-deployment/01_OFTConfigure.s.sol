@@ -54,7 +54,10 @@ contract DeployOFTScript is Script, L2Constants {
     function deployOFT() internal {
         console.log("Deploying OFT contract...");
 
-        bytes memory implCreationCode = abi.encodePacked(type(EtherfiOFTUpgradeable).creationCode, abi.encode(DEPLOYMENT_LZ_ENDPOINT));
+        require(DEPLOYMENT_BLOCKED_LIB != address(0), "registry entry has no BLOCKED_LIB");
+        bytes memory implCreationCode = abi.encodePacked(
+            type(EtherfiOFTUpgradeable).creationCode, abi.encode(DEPLOYMENT_LZ_ENDPOINT, DEPLOYMENT_BLOCKED_LIB)
+        );
 
         oftDeployment.implementationAddress = CREATE3.deployCreate3(keccak256("EtherfiOFTUpgradeable-impl"), implCreationCode);
 

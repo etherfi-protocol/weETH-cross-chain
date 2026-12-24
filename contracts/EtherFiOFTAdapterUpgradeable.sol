@@ -4,25 +4,37 @@ pragma solidity ^0.8.22;
 import {OFTAdapterUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/OFTAdapterUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {AccessControlUpgradeable} from "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
+import {PairwiseRateLimiter} from "./PairwiseRateLimiter.sol";
 import {OFTControls} from "./OFTControls.sol";
 
-contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpgradeable, PausableUpgradeable, OFTControls {
-    using SafeERC20 for IERC20;
-
+contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpgradeable, PausableUpgradeable, PairwiseRateLimiter, OFTControls {
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
     bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
     bytes32 public constant BLACKLISTER_ROLE = keccak256("BLACKLISTER_ROLE");
     bytes32 public constant WHITELISTER_ROLE = keccak256("WHITELISTER_ROLE");
-    bytes32 public constant PAUSER_UNTIL_ROLE = keccak256("PAUSER_UNTIL_ROLE");
+    bytes32 public constant MESSAGE_OPERATOR_ROLE = keccak256("MESSAGE_OPERATOR_ROLE");
+
+    /**
+     * @notice PairwiseRateLimiter key that holds the inbound cap shared by every lane (F10). No LayerZero endpoint
+     * id is 0, so no lane's own limit uses this key. `_credit` checks it after the lane's own inbound limit, and
+     * nothing checks the outbound entry under this key. The owner changes it with `setInboundRateLimits`.
+     */
+    uint32 public constant AGGREGATE_INBOUND_EID = 0;
+
+    error NotProxyAdmin();
+    error EmptyAggregateInboundLimit();
 
     /**
      * @dev Constructor for EtherfiOFTAdapterUpgradeable
      * @param _token The address of the already deployed weETH token 
      * @param _lzEndpoint The LZ endpoint address
+     * @param _blockedLib LayerZero's BlockedMessageLib on this chain, used by `blockPathway`
      */
-    constructor(address _token, address _lzEndpoint) OFTAdapterUpgradeable(_token, _lzEndpoint) {
+    constructor(address _token, address _lzEndpoint, address _blockedLib)
+        OFTAdapterUpgradeable(_token, _lzEndpoint)
+        OFTControls(_blockedLib)
+    {
         _disableInitializers();
     }
 
@@ -38,14 +50,17 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         _grantRole(DEFAULT_ADMIN_ROLE, _owner);
     }
 
-    function _debitView(
-        uint256 _amountLD,
-        uint256 _minAmountLD,
-        uint32 _dstEid
-    ) internal view virtual override returns (uint256 amountSentLD, uint256 amountReceivedLD) {
-        amountSentLD = _removeDust(_amountLD);
-        amountReceivedLD = _amountAfterFee(_dstEid, amountSentLD, decimalConversionRate);
-        if (amountReceivedLD < _minAmountLD) revert SlippageExceeded(amountReceivedLD, _minAmountLD);
+    /**
+     * @notice Sets the aggregate inbound cap in the upgrade transaction. An unset cap has limit 0 and would stop
+     * every inbound transfer, so the ProxyAdmin calls this through upgradeAndCall. The owner changes it later
+     * with setInboundRateLimits on AGGREGATE_INBOUND_EID.
+     */
+    function initializeAggregateInboundLimit(uint256 _limit, uint256 _window) external reinitializer(3) {
+        if (msg.sender != ERC1967Utils.getAdmin()) revert NotProxyAdmin();
+        if (_limit == 0 || _window == 0) revert EmptyAggregateInboundLimit();
+        RateLimitConfig[] memory configs = new RateLimitConfig[](1);
+        configs[0] = RateLimitConfig(AGGREGATE_INBOUND_EID, _limit, _window);
+        _setInboundRateLimits(configs);
     }
 
     function _debit(
@@ -53,10 +68,10 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         uint256 _minAmountLD,
         uint32 _dstEid
     ) internal virtual override whenNotPaused() returns (uint256 amountSentLD, uint256 amountReceivedLD) {
-        _checkOutbound(_dstEid, msg.sender);
+        _requireLaneNotPaused(_dstEid);
+        _requireAllowlisted(msg.sender);
         _checkAndUpdateOutboundRateLimit(_dstEid, _amountLD);
-        (amountSentLD, amountReceivedLD) = super._debit(_amountLD, _minAmountLD, _dstEid);
-        if (amountSentLD > amountReceivedLD) innerToken.safeTransfer(feeDeposit(), amountSentLD - amountReceivedLD);
+        return super._debit(_amountLD, _minAmountLD, _dstEid);
     }
 
     function _credit(
@@ -64,8 +79,9 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused() returns (uint256 amountReceivedLD) {
-        _checkInbound(_srcEid);
+        _requireLaneNotPaused(_srcEid);
         _checkAndUpdateInboundRateLimit(_srcEid, _amountLD);
+        _checkAndUpdateInboundRateLimit(AGGREGATE_INBOUND_EID, _amountLD);
         address recipient = _redirectCredit(_to, _amountLD);
         super._credit(recipient, _amountLD, 0);
         return recipient == _to ? _amountLD : 0;
@@ -88,6 +104,12 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         _unpause();
     }
 
+    /// @notice Lets the UNPAUSER take PAUSER from a lost or misbehaving key without the owner timelock. It
+    /// cannot grant or remove any other role. Reverts when `account` is not a pauser, so a wrong address shows.
+    function revokePauser(address account) external onlyRole(UNPAUSER_ROLE) {
+        if (!_revokeRole(PAUSER_ROLE, account)) revert NotPauser(account);
+    }
+
     /**
      * @dev Overrides the role admin logic from AccessControlUpgradeable to restrict granting roles to the owner
      */
@@ -102,15 +124,8 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         _revokeRole(role, account);
     }
 
-    function _checkControlOwner() internal view virtual override {
-        _checkOwner();
-    }
-
     function _checkControlRole(ControlRole role) internal view virtual override {
-        if (role == ControlRole.PAUSER) _checkRole(PAUSER_ROLE);
-        else if (role == ControlRole.UNPAUSER) _checkRole(UNPAUSER_ROLE);
-        else if (role == ControlRole.PAUSER_UNTIL) _checkRole(PAUSER_UNTIL_ROLE);
-        else if (role == ControlRole.BLACKLISTER) _checkRole(BLACKLISTER_ROLE);
-        else _checkRole(WHITELISTER_ROLE);
+        bytes32[5] memory ids = [PAUSER_ROLE, UNPAUSER_ROLE, BLACKLISTER_ROLE, WHITELISTER_ROLE, MESSAGE_OPERATOR_ROLE];
+        _checkRole(ids[uint256(role)]);
     }
 }
