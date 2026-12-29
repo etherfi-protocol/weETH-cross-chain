@@ -2,7 +2,7 @@
 pragma solidity ^0.8.22;
 
 import {OFTAdapterUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/OFTAdapterUpgradeable.sol";
-import {SendParam} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
+import {SendParam as OFTSendParam} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {AccessControlUpgradeable} from "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
@@ -76,7 +76,7 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
     }
 
     /// @dev Used by both `quoteSend` and `send`, so both revert for a recipient of address zero.
-    function _buildMsgAndOptions(SendParam calldata _sendParam, uint256 _amountLD)
+    function _buildMsgAndOptions(OFTSendParam calldata _sendParam, uint256 _amountLD)
         internal
         view
         virtual

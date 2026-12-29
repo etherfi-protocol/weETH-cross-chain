@@ -6,7 +6,7 @@ import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/Pau
 import {EnumerableRoles} from "solady/src/auth/EnumerableRoles.sol";
 
 import {OFTUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/OFTUpgradeable.sol";
-import {SendParam} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
+import {SendParam as OFTSendParam} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 import {IMintableERC20} from "../interfaces/IMintableERC20.sol";
 import {PairwiseRateLimiter} from "./PairwiseRateLimiter.sol";
 import {OFTControls} from "./OFTControls.sol";
@@ -56,7 +56,7 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
     }
 
     /// @dev Used by both `quoteSend` and `send`, so both revert for a recipient of address zero.
-    function _buildMsgAndOptions(SendParam calldata _sendParam, uint256 _amountLD)
+    function _buildMsgAndOptions(OFTSendParam calldata _sendParam, uint256 _amountLD)
         internal
         view
         virtual
