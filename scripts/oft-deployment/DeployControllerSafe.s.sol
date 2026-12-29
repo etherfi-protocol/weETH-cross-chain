@@ -3,6 +3,7 @@ pragma solidity ^0.8.13;
 
 import "forge-std/console.sol";
 import "forge-std/Script.sol";
+import {ControllerSafeCheck} from "./ControllerSafeCheck.sol";
 
 interface IGnosisSafeProxyFactory {
     function createProxyWithNonce(address singleton, bytes calldata initializer, uint256 saltNonce)
@@ -23,10 +24,9 @@ interface IGnosisSafeProxyFactory {
 ///
 /// forge script scripts/oft-deployment/DeployControllerSafe.s.sol:DeployControllerSafe \
 ///   --rpc-url <rpc> --ledger --sender 0x8D5AAc5d3d5cda4c404fA7ee31B0822B648Bb150 --broadcast
-contract DeployControllerSafe is Script {
+contract DeployControllerSafe is Script, ControllerSafeCheck {
     IGnosisSafeProxyFactory private constant SAFE_FACTORY =
         IGnosisSafeProxyFactory(0xC22834581EbC8527d974F8a1c97E1bEA4EF910BC);
-    address private constant SAFE_SINGLETON = 0xfb1bffC9d739B8D520DaF37dF666da4C687191EA;
     uint256 private constant SAFE_SALT_NONCE = 0;
     address private constant CANON_CONTROLLER_SAFE = 0x7a00657a45420044bc526B90Ad667aFfaee0A868;
 
@@ -53,9 +53,12 @@ contract DeployControllerSafe is Script {
 
     function run() public {
         require(address(SAFE_FACTORY).code.length > 0, "Safe factory not deployed on this chain");
+        // Without the singleton the factory still creates the proxy, but leaves it open for anyone to set up.
+        _requireSafeLibraries();
 
         if (CANON_CONTROLLER_SAFE.code.length > 0) {
-            console.log("Controller Safe already deployed at", CANON_CONTROLLER_SAFE);
+            _requireControllerSafe(CANON_CONTROLLER_SAFE);
+            console.log("Controller Safe already deployed and matches policy:", CANON_CONTROLLER_SAFE);
             return;
         }
 
@@ -64,7 +67,8 @@ contract DeployControllerSafe is Script {
         vm.stopBroadcast();
 
         require(safe == CANON_CONTROLLER_SAFE, "Safe address != canonical 0x7a00657a");
+        _requireControllerSafe(safe);
         console.log("Controller Safe deployed (2-of-5):", safe);
-        console.log("Next: 03_OFTOwnershipTransfer (handoff), then migrate to 4-of-7 via 3CP.");
+        console.log("Next: 01_OFTConfigure, 03_OFTOwnershipTransfer (handoff), then migrate to 4-of-7 via 3CP.");
     }
 }

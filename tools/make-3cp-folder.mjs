@@ -32,6 +32,7 @@ import {execFileSync} from "node:child_process";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const GH_REPO = process.env.CP3_GH_REPO || "etherfi-protocol/3CP-secure";
 const ZERO32 = "0x" + "0".repeat(64);
+const SAFE_SENTINEL_OWNER = "0x0000000000000000000000000000000000000001";
 const DEFAULT_DELAY = 172800; // 2 days, fallback if timelock minDelay is unreadable
 
 const parseArgs = (argv) => {
@@ -125,22 +126,35 @@ function buildHandoff(c) {
   }];
 }
 
+// The Safe address depends on `initialOwners`, so an owner replaced since then is swapped out here.
+// Must run before any other owner change: swapOwner names the previous owner in the setup order.
 function buildSafeMigration(c, policy) {
   const cs = policy.controllerSafe;
   const safe = c.CONTROLLER_SAFE.toLowerCase();
-  const initial = new Set(cs.initialOwners.map((a) => a.toLowerCase()));
-  const toAdd = cs.finalOwners.filter((a) => !initial.has(a.toLowerCase()));
-  const txs = toAdd.map((owner, i) => {
+  const lower = (list) => list.map((a) => a.toLowerCase());
+  const initial = lower(cs.initialOwners);
+  const final = lower(cs.finalOwners);
+  const toAdd = cs.finalOwners.filter((a) => !initial.includes(a.toLowerCase()));
+  const toRemove = cs.initialOwners.filter((a) => !final.includes(a.toLowerCase()));
+  if (toRemove.length > 1 || toAdd.length <= toRemove.length) {
+    throw new Error("safe-migration supports one replaced owner plus at least one added owner");
+  }
+
+  const calls = toRemove.map((old) => {
+    const i = initial.indexOf(old.toLowerCase());
+    const prev = i === 0 ? SAFE_SENTINEL_OWNER : cs.initialOwners[i - 1];
+    return ["swapOwner(address,address,address)", prev, old, toAdd.shift()];
+  });
+  toAdd.forEach((owner, i) => {
     const threshold = i === toAdd.length - 1 ? cs.finalThreshold : cs.initialThreshold;
-    return {to: safe, value: "0", data: calldata("addOwnerWithThreshold(address,uint256)", owner, String(threshold))};
+    calls.push(["addOwnerWithThreshold(address,uint256)", owner, String(threshold)]);
   });
   return [{
     label: `${c.NAME}: controller Safe ${cs.initialThreshold}-of-${cs.initialOwners.length} -> ${cs.finalThreshold}-of-${cs.finalOwners.length}`,
     safe,
     chainId: String(c.CHAIN_ID),
-    transactions: txs,
-    lines: txs.map((_, i) =>
-      `${i + 1}. addOwnerWithThreshold(${toAdd[i]}, ${i === toAdd.length - 1 ? cs.finalThreshold : cs.initialThreshold})  [Safe self-call]`),
+    transactions: calls.map((call) => ({to: safe, value: "0", data: calldata(...call)})),
+    lines: calls.map(([sig, ...args], i) => `${i + 1}. ${sig.split("(")[0]}(${args.join(", ")})  [Safe self-call]`),
     note: "Signed by the initial owners. Safe self-calls (to == Safe).",
   }];
 }

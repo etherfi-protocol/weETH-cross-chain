@@ -12,6 +12,7 @@ import "../../utils/LayerZeroHelpers.sol";
 import "../../interfaces/ICreate3Deployer.sol";
 import "../../contracts/native-minting/EtherfiL1SyncPoolETH.sol";
 import "../../contracts/libraries/Constants.sol";
+import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLibManager.sol";
 import {Origin} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
@@ -60,7 +61,7 @@ contract DeployConfigureL1OPStack is Script, L2Constants, GnosisHelpers {
 
         DummyTokenUpgradeable dummyToken = DummyTokenUpgradeable(proxy);
         dummyToken.grantRole(MINTER_ROLE, L1_SYNC_POOL);
-        dummyToken.grantRole(DEFAULT_ADMIN_ROLE, L1_CONTRACT_CONTROLLER);
+        dummyToken.grantRole(DEFAULT_ADMIN_ROLE, L1_TIMELOCK);
         dummyToken.renounceRole(DEFAULT_ADMIN_ROLE, DEPLOYER_ADDRESS);
 
         return proxy;
@@ -81,7 +82,7 @@ contract DeployConfigureL1OPStack is Script, L2Constants, GnosisHelpers {
                     L1ScrollReceiverETHUpgradeable.initialize.selector,
                     L1_SYNC_POOL,
                     config.L1_MESSENGER,
-                    L1_CONTRACT_CONTROLLER
+                    L1_TIMELOCK
                 )
             )
         );
@@ -92,69 +93,65 @@ contract DeployConfigureL1OPStack is Script, L2Constants, GnosisHelpers {
         return proxy;
     }
 
-    function getTimelockScheduleTransactions(ConfigPerL2 storage config) internal view returns (string memory) {
-        string memory txs = _getGnosisHeader("1", L1_TIMELOCK_GNOSIS);
+    /// @dev Calls for the L1 timelock, in execution order. The libraries and DVNs are set before `setPeer`, so the
+    ///      lane never accepts messages under the endpoint defaults.
+    function getTimelockCalls(ConfigPerL2 storage config)
+        internal
+        view
+        returns (address[] memory targets, bytes[] memory payloads)
+    {
+        targets = new address[](6);
+        payloads = new bytes[](6);
 
-        bytes memory registerTokenData = abi.encodeWithSignature(
+        targets[0] = L1_VAMP;
+        payloads[0] = abi.encodeWithSignature(
             "registerToken(address,address,bool,uint16,uint32,uint32,bool)",
             config.L1_DUMMY_TOKEN, address(0), true, 0, 20_000, 2_000_000, true
         );
-        txs = string.concat(txs, _getGnosisScheduleTransaction(L1_VAMP, registerTokenData, false));
 
-        bytes memory setReceiverData = abi.encodeWithSignature("setReceiver(uint32,address)", config.L2_EID, config.L1_RECEIVER);
-        txs = string.concat(txs, _getGnosisScheduleTransaction(L1_SYNC_POOL, setReceiverData, false));
+        targets[1] = L1_SYNC_POOL;
+        payloads[1] = abi.encodeWithSignature("setReceiver(uint32,address)", config.L2_EID, config.L1_RECEIVER);
 
-        bytes memory setDummyTokenData = abi.encodeWithSignature("setDummyToken(uint32,address)", config.L2_EID, config.L1_DUMMY_TOKEN);
-        txs = string.concat(txs, _getGnosisScheduleTransaction(L1_SYNC_POOL, setDummyTokenData, false));
+        targets[2] = L1_SYNC_POOL;
+        payloads[2] = abi.encodeWithSignature("setDummyToken(uint32,address)", config.L2_EID, config.L1_DUMMY_TOKEN);
 
-        bytes memory setPeerData = abi.encodeWithSignature("setPeer(uint32,bytes32)", config.L2_EID, LayerZeroHelpers._toBytes32(config.L2_SYNC_POOL));
-        txs = string.concat(txs, _getGnosisScheduleTransaction(L1_SYNC_POOL, setPeerData, true));
+        targets[3] = L1_ENDPOINT;
+        payloads[3] =
+            abi.encodeCall(IMessageLibManager.setReceiveLibrary, (L1_SYNC_POOL, config.L2_EID, L1_RECEIVE_302, 0));
 
-        return txs;
+        targets[4] = L1_ENDPOINT;
+        payloads[4] = abi.encodeCall(
+            IMessageLibManager.setConfig,
+            (L1_SYNC_POOL, L1_RECEIVE_302, LayerZeroHelpers.getDVNConfig(config.L2_EID, L1_DVN))
+        );
+
+        targets[5] = L1_SYNC_POOL;
+        payloads[5] = abi.encodeWithSignature(
+            "setPeer(uint32,bytes32)", config.L2_EID, LayerZeroHelpers._toBytes32(config.L2_SYNC_POOL)
+        );
     }
 
-    function getTimelockExecuteTransactions(ConfigPerL2 storage config) internal view returns (string memory) {
-        string memory txs = _getGnosisHeader("1", L1_TIMELOCK_GNOSIS);
+    function getTimelockTransactions(ConfigPerL2 storage config)
+        internal
+        view
+        returns (string memory scheduleTxs, string memory executeTxs)
+    {
+        (address[] memory targets, bytes[] memory payloads) = getTimelockCalls(config);
+        scheduleTxs = _getGnosisHeader("1", L1_TIMELOCK_GNOSIS);
+        executeTxs = scheduleTxs;
 
-        bytes memory registerTokenData = abi.encodeWithSignature(
-            "registerToken(address,address,bool,uint16,uint32,uint32,bool)",
-            config.L1_DUMMY_TOKEN, address(0), true, 0, 20_000, 2_000_000, true
-        );
-        txs = string.concat(txs, _getGnosisExecuteTransaction(L1_VAMP, registerTokenData, false));
-
-        bytes memory setReceiverData = abi.encodeWithSignature("setReceiver(uint32,address)", config.L2_EID, config.L1_RECEIVER);
-        txs = string.concat(txs, _getGnosisExecuteTransaction(L1_SYNC_POOL, setReceiverData, false));
-
-        bytes memory setDummyTokenData = abi.encodeWithSignature("setDummyToken(uint32,address)", config.L2_EID, config.L1_DUMMY_TOKEN);
-        txs = string.concat(txs, _getGnosisExecuteTransaction(L1_SYNC_POOL, setDummyTokenData, false));
-
-        bytes memory setPeerData = abi.encodeWithSignature("setPeer(uint32,bytes32)", config.L2_EID, LayerZeroHelpers._toBytes32(config.L2_SYNC_POOL));
-        txs = string.concat(txs, _getGnosisExecuteTransaction(L1_SYNC_POOL, setPeerData, true));
-
-        return txs;
-    }
-
-    function getControllerConfigTransactions(ConfigPerL2 storage config) internal view returns (string memory) {
-        string memory txs = _getGnosisHeader("1", L1_CONTRACT_CONTROLLER);
-
-        string memory setLZConfigReceive = iToHex(
-            abi.encodeWithSignature(
-                "setConfig(address,address,(uint32,uint32,bytes)[])",
-                L1_SYNC_POOL,
-                L1_RECEIVE_302,
-                LayerZeroHelpers.getDVNConfigWithBlockConfirmations(config.L2_EID, L1_DVN, 64)
-            )
-        );
-        txs = string.concat(txs, _getGnosisTransaction(iToHex(abi.encodePacked(L1_ENDPOINT)), setLZConfigReceive, true));
-
-        return txs;
+        for (uint256 i = 0; i < targets.length; i++) {
+            bool isLast = i == targets.length - 1;
+            scheduleTxs = string.concat(scheduleTxs, _getGnosisScheduleTransaction(targets[i], payloads[i], isLast));
+            executeTxs = string.concat(executeTxs, _getGnosisExecuteTransaction(targets[i], payloads[i], isLast));
+        }
     }
 
     function run() public {
         ConfigPerL2 storage config = getTargetChain();
         console.log("Target chain:", config.NAME);
 
-        vm.startBroadcast();
+        vm.startBroadcast(DEPLOYER_ADDRESS);
 
         console.log("Deploying L1 contracts for", config.NAME);
         deployDummyToken(config);
@@ -164,19 +161,17 @@ contract DeployConfigureL1OPStack is Script, L2Constants, GnosisHelpers {
 
         string memory schedulePath = string.concat("./output/", config.NAME, "_L1_TimelockSchedule.json");
         string memory executePath = string.concat("./output/", config.NAME, "_L1_TimelockExecute.json");
-        string memory configPath = string.concat("./output/", config.NAME, "_L1_ControllerConfig.json");
 
-        vm.writeJson(getTimelockScheduleTransactions(config), schedulePath);
-        vm.writeJson(getTimelockExecuteTransactions(config), executePath);
-        vm.writeJson(getControllerConfigTransactions(config), configPath);
+        (string memory scheduleTxs, string memory executeTxs) = getTimelockTransactions(config);
+        vm.writeJson(scheduleTxs, schedulePath);
+        vm.writeJson(executeTxs, executePath);
 
         vm.stopBroadcast();
 
         console.log("Simulating gnosis transaction bundles...");
         executeGnosisTransactionBundle(schedulePath, L1_TIMELOCK_GNOSIS);
-        vm.warp(block.timestamp + 3 days);
+        vm.warp(block.timestamp + L1_TIMELOCK_DELAY);
         executeGnosisTransactionBundle(executePath, L1_TIMELOCK_GNOSIS);
-        executeGnosisTransactionBundle(configPath, L1_CONTRACT_CONTROLLER);
         console.log("All transaction bundles simulated successfully");
 
     }

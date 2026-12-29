@@ -100,7 +100,44 @@ contract ContractCodeChecker {
         if (compareBytes(localBytecode, onchainRuntimeBytecode)) {
             console2.log("-> Full Bytecode Match: Success\n");
         } else {
-            console2.log("-> Full Bytecode Match: Fail\n");
+            revert("Full bytecode mismatch");
+        }
+    }
+
+    /**
+     * @dev Compares a live proxy with a local one after swapping the local admin for `expectedAdmin`. The admin of
+     * a TransparentUpgradeableProxy is an immutable in its code, and the ERC-1967 admin slot is only a copy of it,
+     * so a proxy can report the right admin in the slot and still obey another one.
+     */
+    function verifyProxyByteCodeMatch(address deployedProxy, address localProxy, address localAdmin, address expectedAdmin)
+        public
+        view
+    {
+        (bytes memory expected, uint256 replaced) = _replaceAddress(localProxy.code, localAdmin, expectedAdmin);
+        require(replaced > 0, "Local proxy code does not contain its admin");
+        require(keccak256(expected) == keccak256(deployedProxy.code), "Proxy bytecode or immutable admin mismatch");
+        console2.log("-> Proxy Bytecode and Immutable Admin Match: Success\n");
+    }
+
+    /// @dev Replaces every 32-byte word that holds `from`, which is how solc writes an address immutable.
+    function _replaceAddress(bytes memory code, address from, address to)
+        internal
+        pure
+        returns (bytes memory result, uint256 replaced)
+    {
+        result = code;
+        bytes32 needle = bytes32(uint256(uint160(from)));
+        bytes32 value = bytes32(uint256(uint160(to)));
+        for (uint256 i = 32; i + 32 <= code.length + 32; i++) {
+            bytes32 word;
+            assembly {
+                word := mload(add(code, i))
+            }
+            if (word != needle) continue;
+            assembly {
+                mstore(add(result, i), value)
+            }
+            replaced++;
         }
     }
 

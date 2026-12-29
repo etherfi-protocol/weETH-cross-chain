@@ -17,6 +17,7 @@ import "../../contracts/EtherFiTimelock.sol";
 import "../../utils/L2Constants.sol";
 import "../../utils/LayerZeroHelpers.sol";
 import "../../interfaces/ICreate3Deployer.sol";
+import {ControllerSafeCheck} from "./ControllerSafeCheck.sol";
 
 struct OFTDeployment {
     address adminAddress;
@@ -26,7 +27,7 @@ struct OFTDeployment {
 }
 
 // forge script scripts/oft-deployment/01_OFTConfigure.s.sol:DeployOFTScript --via-ir  --ledger --sender 0x8D5AAc5d3d5cda4c404fA7ee31B0822B648Bb150 --rpc-url "deployment rpc"  --verify --etherscan-api-key "etherscan key"
-contract DeployOFTScript is Script, L2Constants {
+contract DeployOFTScript is Script, L2Constants, ControllerSafeCheck {
     using OptionsBuilder for bytes;
 
     ICreate3Deployer private CREATE3 = ICreate3Deployer(L2_CREATE3_DEPLOYER);
@@ -38,17 +39,30 @@ contract DeployOFTScript is Script, L2Constants {
 
     function run() public {
         scriptDeployer = DEPLOYER_ADDRESS;
+        _checkControllerSafe();
         vm.startBroadcast();
 
         deployOFT();
 
         configureRateLimits();
-        configurePeer();
         configureEnforcedOptions();
         configureLibraries();
         configureDVN();
+        // Last: once a peer is set, the endpoint accepts messages verified under the current DVN config, and a
+        // message verified under LayerZero's defaults stays executable after the config changes.
+        configurePeer();
 
         vm.stopBroadcast();
+    }
+
+    /// @dev The timelock deployed here gives the Safe its proposer and executor roles for good. A dry run may
+    ///      happen before the Safe exists, so only that case is a warning.
+    function _checkControllerSafe() internal view {
+        if (DEPLOYMENT_CONTRACT_CONTROLLER.code.length == 0 && !vm.isContext(VmSafe.ForgeContext.ScriptBroadcast)) {
+            console.log("WARNING: controller Safe is not deployed. Run DeployControllerSafe before broadcasting.");
+            return;
+        }
+        _requireControllerSafe(DEPLOYMENT_CONTRACT_CONTROLLER);
     }
 
     function deployOFT() internal {
