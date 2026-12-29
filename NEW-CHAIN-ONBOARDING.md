@@ -169,10 +169,10 @@ migrate it to the mesh standard **4-of-7**:
 node tools/make-3cp-folder.mjs --type safe-migration --chain <chainKey> --out /path/to/3CP-secure
 ```
 
-This emits the Safe self-call bundle (`addOwnerWithThreshold` for each added
-owner, the last call setting threshold 4), signed by the original 2-of-5
-owners. The owner sets and thresholds come from `registry/policy.json`
-(`controllerSafe`).
+This emits the Safe self-call bundle (`swapOwner` for the initial owner that
+`finalOwners` replaces, then `addOwnerWithThreshold` for each added owner, the
+last call setting threshold 4), signed by the original 2-of-5 owners. The owner
+sets and thresholds come from `registry/policy.json` (`controllerSafe`).
 
 ## Contract verification (explorer source)
 
