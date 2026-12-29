@@ -2,6 +2,7 @@
 pragma solidity ^0.8.22;
 
 import {OFTAdapterUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/OFTAdapterUpgradeable.sol";
+import {SendParam} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {AccessControlUpgradeable} from "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
@@ -74,12 +75,25 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         return super._debit(_amountLD, _minAmountLD, _dstEid);
     }
 
+    /// @dev Used by both `quoteSend` and `send`, so both revert for a recipient of address zero.
+    function _buildMsgAndOptions(SendParam calldata _sendParam, uint256 _amountLD)
+        internal
+        view
+        virtual
+        override
+        returns (bytes memory message, bytes memory options)
+    {
+        _requireRecipient(_sendParam.to);
+        return super._buildMsgAndOptions(_sendParam, _amountLD);
+    }
+
     function _credit(
         address _to,
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused() returns (uint256 amountReceivedLD) {
         _requireLaneNotPaused(_srcEid);
+        if (_isUndeliverable(_to, _amountLD, _srcEid)) return 0;
         _checkAndUpdateInboundRateLimit(_srcEid, _amountLD);
         _checkAndUpdateInboundRateLimit(AGGREGATE_INBOUND_EID, _amountLD);
         address recipient = _redirectCredit(_to, _amountLD);

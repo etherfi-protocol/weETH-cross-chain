@@ -6,6 +6,7 @@ import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/Pau
 import {EnumerableRoles} from "solady/src/auth/EnumerableRoles.sol";
 
 import {OFTUpgradeable} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/OFTUpgradeable.sol";
+import {SendParam} from "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oft/interfaces/IOFT.sol";
 import {IMintableERC20} from "../interfaces/IMintableERC20.sol";
 import {PairwiseRateLimiter} from "./PairwiseRateLimiter.sol";
 import {OFTControls} from "./OFTControls.sol";
@@ -54,12 +55,25 @@ contract EtherfiOFTUpgradeable is OFTUpgradeable, EnumerableRoles, PausableUpgra
         return super._debit(_amountLD, _minAmountLD, _dstEid);
     }
 
+    /// @dev Used by both `quoteSend` and `send`, so both revert for a recipient of address zero.
+    function _buildMsgAndOptions(SendParam calldata _sendParam, uint256 _amountLD)
+        internal
+        view
+        virtual
+        override
+        returns (bytes memory message, bytes memory options)
+    {
+        _requireRecipient(_sendParam.to);
+        return super._buildMsgAndOptions(_sendParam, _amountLD);
+    }
+
     function _credit(
         address _to,
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused() returns (uint256 amountReceivedLD) {
         _requireLaneNotPaused(_srcEid);
+        if (_isUndeliverable(_to, _amountLD, _srcEid)) return 0;
         _checkAndUpdateInboundRateLimit(_srcEid, _amountLD);
         address recipient = _redirectCredit(_to, _amountLD);
         super._credit(recipient, _amountLD, 0);
