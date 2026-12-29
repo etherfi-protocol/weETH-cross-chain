@@ -71,7 +71,7 @@ not `msg.sender`) and initializes the proxy with it as OFT owner and ProxyAdmin 
 the rate-limit/peer/option/DVN calls in the same broadcast. From any other signer the CREATE3
 deploys still succeed — the salts carry no sender — and then every config call reverts
 `OwnableUnauthorizedAccount`, leaving the chain **deployed but unconfigured and owned by an
-address nobody present controls**. `03_OFTOwnershipTransfer` is owner-gated the same way. Step 5
+address nobody present controls**. `03_OFTOwnershipTransfer` is owner-gated the same way. Step 4
 (controller Safe) is the one exception: its address depends only on (factory, singleton,
 initializer, saltNonce), so anyone funded can deploy it. The `deploy.sh` Ledger gate exists
 precisely to turn that mid-broadcast failure into a refusal before anything is signed.
@@ -80,19 +80,21 @@ precisely to turn that mid-broadcast failure into a refusal before anything is s
 1. **Registry entry:** `node tools/resolve-chain.mjs <chainKey> --rpc <url>` → resolves endpoint, 302 libs, 4 sorted DVNs into `registry/chains.json`. Then hand-add the peer allow-list (`peerEids`/`peerOfts`/`peerLimits`/`peerWindows`). Set `CONTROLLER_SAFE` to the canonical `0x7a00657a…` (same on every chain — copy from `policy.json` → `canonical.controllerSafe`); set `OFT`/`OFT_IMPL`/`PROXY_ADMIN`/`TIMELOCK` to the canonical CREATE3 addresses. Policy in `registry/policy.json`.
 2. **Load check:** `TARGET_CHAIN=<chainKey> forge test --match-contract TargetLoaderTest -vvv`.
 3. **Dry run:** the script above. Must end `Script ran successfully`.
-4. **Deploy OFT + config (Ledger):**
+4. **Deploy controller Safe (Ledger):**
+   ```bash
+   forge script scripts/oft-deployment/DeployControllerSafe.s.sol:DeployControllerSafe \
+     --rpc-url <url> --ledger --sender <deployer> --broadcast
+   ```
+   Deterministic 2-of-5 at `0x7a00657a…` from the recovered initializer; idempotent; asserts the canonical address. It reverts when the Safe 1.3.0 singleton or fallback handler is missing on the chain, and when a Safe already at the address differs from `policy.json` (owners, threshold, singleton, module, guard, handler). Migrate to 4-of-7 in step 10.
+5. **Deploy OFT + config (Ledger):**
    ```bash
    TARGET_CHAIN=<chainKey> forge script scripts/oft-deployment/01_OFTConfigure.s.sol:DeployOFTScript \
      --rpc-url <url> --ledger --sender <deployer> --broadcast --slow
    ```
    Deployer must hold gas first (CREATE3 → addresses are deployer-independent). Skip inline `--verify` (forge can't map CREATE3 factory deploys).
-5. **Deploy controller Safe (Ledger):**
-   ```bash
-   forge script scripts/oft-deployment/DeployControllerSafe.s.sol:DeployControllerSafe \
-     --rpc-url <url> --ledger --sender <deployer> --broadcast
-   ```
-   Deterministic 2-of-5 at `0x7a00657a…` from the recovered initializer; idempotent (skips if already deployed); asserts the canonical address. Migrate to 4-of-7 in step 10.
-5b. **The new chain's own message libraries are pinned in step 4, before the handoff.**
+   It refuses to broadcast unless the Safe from step 4 passes `ControllerSafeCheck`, because the timelock it
+   deploys gives that Safe the proposer and executor roles. Peers are set last, after libraries and DVNs.
+5b. **The new chain's own message libraries are pinned in step 5, before the handoff.**
    `01_OFTConfigure` now calls `configureLibraries()` (send + receive → the 302 libs, per peer EID,
    skipping anything already pinned) while the **deployer still holds owner and delegate**. Do this
    before step 6, never after: once ownership is on the timelock the same two calls cost a
@@ -106,8 +108,8 @@ precisely to turn that mid-broadcast failure into a refusal before anything is s
 
 6. **Ownership handoff (deployer Ledger, NOT a 3CP for a fresh deploy):**
    `forge script scripts/oft-deployment/03_OFTOwnershipTransfer.s.sol:OFTOwnershipTransfer --rpc-url <url> --sender <deployer> --ledger --broadcast --slow`
-   → OFT owner, ProxyAdmin owner, **and LZ delegate all → timelock**; pauser = EOA, unpauser = Safe. (The Safe from step 5 must exist — it becomes unpauser + timelock proposer/executor.) `make-3cp-folder --type handoff` is only for migrating chains *already* Safe-owned.
-7. **Verify roles/config on-chain:** `TARGET_CHAIN=<chainKey> forge script scripts/oft-deployment/04_OFTVerification.s.sol:verifyOFT` — owner/proxyAdmin/**delegate all == timelock**, pauser == EOA, unpauser == Safe, DVN 4-of-4@45, limits. (Needs the registry to carry the chain's RPC; for Robinhood the API key is scrubbed, so spot-check with `cast` instead.)
+   → OFT owner, ProxyAdmin owner, **and LZ delegate all → timelock**; pauser = EOA, unpauser = Safe. (The Safe from step 4 must exist — it becomes unpauser + timelock proposer/executor.) `make-3cp-folder --type handoff` is only for migrating chains *already* Safe-owned.
+7. **Verify roles/config on-chain:** `TARGET_CHAIN=<chainKey> forge script scripts/oft-deployment/04_OFTVerification.s.sol:verifyOFT` — owner/proxyAdmin/**delegate all == timelock**, pauser == EOA, unpauser == Safe, DVN 4-of-4@45, pinned libraries, peers, limits. It also requires exact bytecode for the OFT, proxy (including its immutable admin), ProxyAdmin and timelock, a 3 day delay, no minter and zero supply. **It must pass before step 9.** On a chain that already bridges, set `ALREADY_LIVE=true` to skip only the supply check. (Needs the registry to carry the chain's RPC; for Robinhood the API key is scrubbed, so spot-check with `cast` instead.)
 8. **Verify all deployed contracts on the explorer** (do this for every deploy — see Contract verification below).
 9. **Reverse-peer wiring (3CP):** one proposal per peer chain (Eth/Base/OP) — `setPeer` + **inbound AND outbound rate limits** + **4-of-4 DVN@45 + enforced options + pinned message libraries** for the new EID. Without the DVN config the inbound side falls back to the chain's **1-DVN default** — always include it. **Rate limits are mandatory on EVERY peer including the L1 adapter** — `EtherFiOFTAdapterUpgradeable` *and* `EtherfiOFTUpgradeable` both inherit `PairwiseRateLimiter`, and an **unset** pathway has limit 0 → `amountCanBeSent == 0` → every bridge in/out of that pathway reverts (`Out/InboundRateLimitExceeded`) on day one. (This bit #574: `make-3cp-folder.mjs` had a `chainId == 1` guard that skipped L1 rate limits on the false premise "L1 adapter has none" — removed. Never special-case mainnet for rate limits.) **Pin the libraries too** (`setSendLibrary` / `setReceiveLibrary` to the 302 libs): a pathway left on the LayerZero **default** lib silently follows a LZ default-library rotation with no governance action on our side. `node tools/make-3cp-folder.mjs --type peer --chain <chainKey> --peer <eth|base|optimism> --rpc <peerRpc> --out <3CP>`. **`--rpc` is required for the lib pin** — the tool reads `isDefaultSendLibrary`/`getReceiveLibrary` off a live fork and emits a pin **only where the pathway is still on the default** (a blind pin reverts `LZ_SameValue`; see gotchas). Routing auto-detected: Safe-owned → direct; timelock-owned → schedule+execute pair. **As of
 STAKE-1551 every live peer is timelock-owned and timelock-delegated, so every leg is a
@@ -123,7 +125,7 @@ only timelock chain, which stopped being true when ownership moved off the Safes
 
    Point it at the proposal folder and give every chain an RPC: `PROPOSAL_DIR=/abs/path/3CP-secure/queued/<N> ETH_MAINNET_RPC_URL=… BASE_MAINNET_RPC_URL=… OP_MAINNET_RPC_URL=… <NEWCHAIN>_MAINNET_RPC_URL=… forge test --match-test testProposalEndToEnd_AllChains -vv` (needs `fs_permissions` read on the 3CP repo). Keep the faster reconstructed-config tests (`*RoundTrip`, `*RevertsWithoutRateLimits`, `*ToAndFro`) and `test/OFTDeployment.t.sol` as self-contained checks, but the **proposal-replay end-to-end run is the gate before signing**. When you add a chain to the batch, add its leg to the end-to-end test. Test gotchas: precompute any `public`-library call (e.g. `_toBytes32`) **before** `vm.prank` (a delegatecall consumes the prank); do the inbound mint **before** any `deal()` (forge `deal` perturbs the OFT's ERC-7201 storage and overflows the next mint); `vm.warp` past the live `lastUpdated` so the decay math doesn't underflow.
 10. **Safe migration 2-of-5 → 4-of-7 (3CP, last):** `node tools/make-3cp-folder.mjs --type safe-migration --chain <chainKey> --out <3CP>` — signed by the original owners.
-11. **Verification report (reviewer artifact):** `node tools/verify-deployment.mjs --chain <chainKey>` → writes `output/verify-<chainKey>.md`. A point-in-time on-chain snapshot with ✅/❌/⚠️ per check (deployment + canonical addresses, ownership/delegate → timelock, timelock roles, controller Safe composition, per-pathway peers/limits/enforced-options/DVN on the new chain **and** the reverse-peer acceptance on each peer), each with the `cast` command to re-run it and explorer/Safe/doc links. RPCs resolve from `--rpc`/`--peer-rpc key=url`, else `.env` `<KEY>_MAINNET_RPC_URL`, else an Alchemy URL built from `ALCHEMY_API_KEY` (eth/base/op) — the key never enters the report. Run it twice: right after deploy (peer-side + Safe-migration checks read ❌ = **pending** until the 3CPs execute), then again after the proposals land (they should flip to ✅). For pauser/unpauser (role-registry indices, not enumerable via `cast`) it points to the forge verifier in step 7. It also spot-checks that the **deployer EOA holds no timelock role** (backdoor check); full extra-holder detection needs a `RoleGranted` event scan (see "Further hardening").
+11. **Verification report (reviewer artifact):** `node tools/verify-deployment.mjs --chain <chainKey>` → writes `output/verify-<chainKey>.md`. A point-in-time on-chain snapshot with ✅/❌/⚠️ per check (deployment + canonical addresses, ownership/delegate → timelock, timelock roles, controller Safe composition, per-pathway peers/limits/enforced-options/DVN on the new chain **and** the reverse-peer acceptance on each peer), each with the `cast` command to re-run it and explorer/Safe/doc links. RPCs resolve from `--rpc`/`--peer-rpc key=url`, else `.env` `<KEY>_MAINNET_RPC_URL`, else an Alchemy URL built from `ALCHEMY_API_KEY` (eth/base/op) — the key never enters the report. Run it twice: right after deploy (peer-side + Safe-migration checks read ❌ = **pending** until the 3CPs execute), then again after the proposals land (they should flip to ✅). For pauser/unpauser (role-registry indices, not enumerable via `cast`) it points to the forge verifier in step 7. It rebuilds the timelock's role holders and the OFT's peers from their events and fails on any holder or peer outside `policy.json` and the registry. A row reads ⚠️ `history unavailable` when the RPC cannot serve the full log history; use an RPC that can. The command exits 1 on any ❌.
 12. **FE/BE chain-registry PRs (cash-be + turbo-neobank) — do this for every onboarding, not just as a follow-up.** A chain deployed and wired on-chain is invisible to users until `cash-be` and `turbo-neobank` know about it. Robinhood's pair is the template: [`cash-be#6486`](https://github.com/etherfi-protocol/cash-be/pull/6486) and [`turbo-neobank#3900`](https://github.com/etherfi-protocol/turbo-neobank/pull/3900). Open both as separate PRs in their own repos/clones (neither lives in this repo):
     - **`cash-be`** (`src/chain-registry/`): add `configs/<chainKey>.config.ts` — a thin `ChainConfig` (`chainId`, `chainName`, `displayName`, `alchemyName`, `viemChain`, `contracts: { production: null, development: null }` since a mesh-only chain doesn't run Cash protocol, `tokens`/`tokenMetadata` from `generateChainTokenConfig(<chain>.id, [SupportedToken.WEETH], false)`, `explorerUrl`, `bridges.layerZeroEid`, `supportsCashProtocol: false`); export it from `configs/index.ts` and add to `ALL_CHAIN_CONFIGS`; if the chain isn't in `viem/chains`, add a local `defineChain` in `constants/index.ts` and register it in `CHAIN_ID_TO_CHAIN` — **and if it IS in `viem/chains`, still check the definition is not a stub.** viem 2.56.5 ships `arc` (id 5042, `nativeCurrency` USDC/18) with **`rpcUrls.default.http: []` and no `blockExplorers` at all**, so importing it and reading `chain.blockExplorers.default.url` for `explorerUrl` yields `undefined` and any transport built from the chain's own RPC list has nowhere to go. Extend the imported chain with the real RPC + explorer rather than trusting it wholesale (for Arc: `https://rpc.mainnet.arc.io`, `https://explorer.arc.io`); add the weETH OFT address to `TOKEN_REGISTRY`'s `weeth` entry and to `buildWeethBridgeRoutes()` — **a new mesh chain with a restricted peer set (e.g. only Eth/Base/OP, not the full free mesh) is a limited-peer entry, not a join to the live mesh**; extend `token-registry.bridge-routes.spec.ts` for the new topology.
     - **`turbo-neobank`** (`apps/cash/`): add the network icon in all three formats under `public/app/cash/images/networks/{svg,png,webp}/<chainKey>.{svg,png,webp}` from the **media kit asked for in step 1** — never substitute a placeholder; add a `networks.<chainKey>` entry in `src/constants/network.ts` (`defineChain` with the chain's **real `nativeCurrency`** — check this per chain, e.g. Arc's is USDC at 18 decimals, not ETH — RPC, explorer, LayerZero `eid`) and import the icon; add the chain to `STARGATE_CHAIN_NAMES` in `send-eoa-flow.tsx` if it's a Stargate-routed destination; extend `send-eoa-flow.test.tsx`'s bridge-route fixture for the new topology.
@@ -291,13 +293,11 @@ Full backlog + threat mapping: `audit/oft-hardening-backlog.md`.
   unique, sorted, and valid; a handoff target must be the canonical timelock; a safe-migration must
   target the canonical controller Safe. This is a hard gate, not a reviewer's eyeball — a
   wrong/attacker `setPeer` target or stray DVN can't be emitted.
-- **Message-library pinning** (step 9) and **deployer-backdoor spot-check** (step 11, below).
+- **Message-library pinning** (step 9) and **role and peer history check** (step 11, below).
 
-**`verify-deployment.mjs` deployer-backdoor check.** The report now asserts the **deployer EOA
-holds none of PROPOSER/EXECUTOR/CANCELLER**. Note: `EtherFiTimelock` is plain `TimelockController`
-(`AccessControl`, **not** `AccessControlEnumerable`) — `getRoleMember` reverts — so detecting
-*unknown* extra role holders requires a **`RoleGranted`/`RoleRevoked` event scan**, which belongs
-in the drift monitor, not a view call.
+**`verify-deployment.mjs` role and peer history.** `EtherFiTimelock` is plain `TimelockController`
+(`AccessControl`, **not** `AccessControlEnumerable`), and OApp peers have no list getter. The report
+rebuilds both sets from `RoleGranted`/`RoleRevoked` and `PeerSet` events (`tools/event-history.mjs`).
 
 **Pending (tracked in the backlog) — do these as the mesh matures:**
 - **Executor config (ULN type 1).** We pin DVNs (type 2) + libraries but never the **executor**;

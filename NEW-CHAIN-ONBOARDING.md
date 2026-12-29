@@ -89,7 +89,12 @@ address is deployer-independent: `0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed`).
 
 ### 4. Broadcast the deploy + config (Ledger)
 
+Deploy the controller Safe first. `01_OFTConfigure` refuses to broadcast without it, because the timelock it
+deploys gives that Safe the proposer and executor roles.
+
 ```bash
+forge script scripts/oft-deployment/DeployControllerSafe.s.sol:DeployControllerSafe \
+  --rpc-url "$NEW_CHAIN_RPC_URL" --ledger --broadcast
 TARGET_CHAIN=<chainKey> forge script scripts/oft-deployment/01_OFTConfigure.s.sol:DeployOFTScript \
   --rpc-url "$NEW_CHAIN_RPC_URL" --ledger --broadcast --verify
 ```
@@ -124,10 +129,16 @@ that Safe — bump the nonce if so.
 TARGET_CHAIN=<chainKey> forge script scripts/oft-deployment/04_OFTVerification.s.sol:verifyOFT
 ```
 
-Asserts implementation/proxy bytecode, roles (owner & proxy-admin owner ==
-timelock, pauser EOA, unpauser/delegate == Safe, timelock roles), and — when a
-peer allow-list is present — the 4-of-4 DVN ULN config @ 45 confirmations,
-enforced options, and per-pathway inbound/outbound rate limits.
+Run it before executing the step 5 proposals. It reverts on any mismatch in:
+
+- bytecode of the OFT, proxy (including its immutable admin), ProxyAdmin and timelock
+- roles: owner, proxy-admin owner and delegate are the timelock, pauser is the EOA, unpauser is the Safe, no minter
+- supply, which must be zero (set `ALREADY_LIVE=true` on a chain that already bridges)
+- timelock delay (3 days) and roles, and the controller Safe's owners, threshold, modules, guard and handler
+- with a peer allow-list: peers, pinned libraries, 4-of-4 DVNs @ 45 confirmations, enforced options, rate limits
+
+Then run `node tools/verify-deployment.mjs --chain <chainKey>`. It also rebuilds the timelock's role holders and
+the OFT's peers from events, and exits 1 on any failed check.
 
 ### 7. Hand owner + delegate to the timelock, then stage the 3CP proposal
 
@@ -159,10 +170,10 @@ migrate it to the mesh standard **4-of-7**:
 node tools/make-3cp-folder.mjs --type safe-migration --chain <chainKey> --out /path/to/3CP-secure
 ```
 
-This emits the Safe self-call bundle (`addOwnerWithThreshold` for each added
-owner, the last call setting threshold 4), signed by the original 2-of-5
-owners. The owner sets and thresholds come from `registry/policy.json`
-(`controllerSafe`).
+This emits the Safe self-call bundle (`swapOwner` for the initial owner that
+`finalOwners` replaces, then `addOwnerWithThreshold` for each added owner, the
+last call setting threshold 4), signed by the original 2-of-5 owners. The owner
+sets and thresholds come from `registry/policy.json` (`controllerSafe`).
 
 ## Contract verification (explorer source)
 

@@ -60,8 +60,15 @@
       "0x5c8c76F2e990F194462dC5f8a8c76Ba16966Ed42",
       "0x4507cfB4B077d5DBdDd520c701E30173d5b59Fad",
       "0x0e706A98F414F49A412107641c0820b0153Ff5Dc",
-      "0xD31074937B28f65db4eeB243916883E335261650",
+      "0x84997ff27EF5D5E0A40A52AA06dDB7fcb35266FF",
       "0x566E58ac0F2c4BCaF6De63760C56cC3f825C48f5"
+    ]
+  },
+  "timelock": {
+    "minDelaySeconds": 259200,
+    "l1MinDelaySeconds": 172800,
+    "guardianCancellers": [
+      "0x055a8B2B65d0aB4E0C17a0168d032464B7E97bdF"
     ]
   },
   "chainKeyAliases": {
