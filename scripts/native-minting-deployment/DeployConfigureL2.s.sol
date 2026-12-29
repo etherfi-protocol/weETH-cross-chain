@@ -53,6 +53,7 @@ contract L2NativeMintingScript is Script, L2Constants, GnosisHelpers {
         
         EtherfiL2ExchangeRateProvider provider = EtherfiL2ExchangeRateProvider(proxy);
         provider.setRateParameters(HYDRA_WETH, BERA.L2_PRICE_ORACLE, 0, L2_PRICE_ORACLE_HEART_BEAT);
+        provider.setRateBounds(HYDRA_WETH, uint128(vm.envUint("MIN_RATE")), uint128(vm.envUint("MAX_RATE")));
         provider.transferOwnership(BERA.L2_CONTRACT_CONTROLLER_SAFE);
 
         return proxy;
@@ -133,7 +134,7 @@ contract L2NativeMintingScript is Script, L2Constants, GnosisHelpers {
         ILayerZeroEndpointV2(BERA.L2_ENDPOINT).setConfig(
             address(syncPool),
             BERA.SEND_302,
-            LayerZeroHelpers.getDVNConfigWithBlockConfirmations(L1_EID, BERA.LZ_DVN, 10)
+            LayerZeroHelpers.getDVNConfig(L1_EID, BERA.LZ_DVN)
         );
 
         // for bera wETH is the L2 input token
