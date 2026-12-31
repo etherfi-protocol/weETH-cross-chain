@@ -23,16 +23,15 @@ These four transfers are done: the owners read as the timelocks on 2026-12-24.
 
 The section below covers the authorities the first step did not.
 
-## Transactions (ready for 3CP)
+## Transactions (executed)
 
 - `output/ethereum-NativeMinting-ProxyAdmin-ToTimelock.json` — L1 controller Safe `0x2aCA71…`, 1 tx.
 - `output/optimism-NativeMinting-ProxyAdmin-ToTimelock.json` — OP controller Safe `0x764682…`, 3 txs.
 
 ## Verification
 
-`test/NativeMintingUpgradeTimelock.t.sol` forks Ethereum and Optimism, executes
-each transfer as the Safe, and asserts (a) the ProxyAdmin owner becomes the
-timelock and (b) the Safe can no longer upgrade. `test/L1SyncPoolUpgrade.t.sol`
+`test/NativeMintingUpgradeTimelock.t.sol` forks Ethereum and Optimism and asserts
+(a) the timelock owns each ProxyAdmin and (b) the Safe cannot upgrade. `test/L1SyncPoolUpgrade.t.sol`
 further proves the L1 sync pool can still be upgraded *through* the timelock
 (schedule → wait `minDelay` → execute) after the move.
 
@@ -87,7 +86,7 @@ Safes on forks. It then checks each new holder, that the Safe can no longer upgr
 and that the L1 sync pool can still mint every dummy token.
 
 ```bash
-L1_FORK_RPC=... OP_FORK_RPC=... BASE_FORK_RPC=... PLASMA_FORK_RPC=... \
+WEETH_RPC_ethereum=... WEETH_RPC_op=... WEETH_RPC_base=... WEETH_RPC_plasma=... \
   forge test --match-path test/NativeMintingOwnersToTimelock.t.sol -vv
 ```
 
