@@ -28,6 +28,12 @@
   "optionalDVNCount": 0,
   "optionalDVNThreshold": 0,
   "confirmations": 45,
+  "lzReceiveGas": {
+    "default": 170000,
+    "ethereum": 250000,
+    "monad": 275000
+  },
+  "_lzReceiveGasNote": "Gas the source chain enforces for delivery on each destination, msgType 1 and 2. test/DeliveryGasFork.t.sol measures what a delivery needs and fails above 80% of these values.",
   "rateLimit": {
     "limitWei": "5000000000000000000000",
     "windowSeconds": 14400
