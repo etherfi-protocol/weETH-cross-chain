@@ -549,15 +549,15 @@ contract OFTControlsUpgradeForkTest is Test {
         // only the role holder reaches the endpoint
         vm.prank(_owner(c));
         vm.expectRevert();
-        oft.skip(c.peerEid, peer, n + 1);
+        oft.nilify(c.peerEid, peer, n + 1, bytes32(0));
         vm.prank(_owner(c));
         if (c.adapter) EtherfiOFTAdapterUpgradeable(c.oft).grantRole(keccak256("MESSAGE_OPERATOR_ROLE"), operator);
         else EtherfiOFTUpgradeable(c.oft).setRole(operator, 6, true);
 
-        // skip: the next nonce is passed over without a payload
-        vm.prank(operator);
-        oft.skip(c.peerEid, peer, n + 1);
-        assertEq(ep.lazyInboundNonce(c.oft, c.peerEid, peer), n + 1, "skip");
+        // skip belongs to the LayerZero delegate, which calls the endpoint directly
+        vm.prank(_owner(c));
+        ep.skip(c.oft, c.peerEid, peer, n + 1);
+        assertEq(ep.lazyInboundNonce(c.oft, c.peerEid, peer), n + 1, "skip by the delegate");
 
         // nilify: a verified packet becomes unexecutable
         _verify(c, n + 2, bytes32("nilify"), message);

@@ -11,6 +11,7 @@ import {
     TransparentUpgradeableProxy
 } from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
@@ -301,6 +302,21 @@ contract OFTControlsAdapterTest is Test {
         assertEq(weETH.balanceOf(escrow), 25 ether);
     }
 
+    function test_CreditRedirect_EscrowCannotBeTheAdapterOrTheLockedToken() public {
+        vm.startPrank(owner);
+        vm.expectRevert(ICreditRedirect.InvalidCreditRedirectConfig.selector);
+        adapter.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(adapter), address(adapter)));
+        vm.expectRevert(ICreditRedirect.InvalidCreditRedirectConfig.selector);
+        adapter.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(adapter), address(weETH)));
+        vm.stopPrank();
+    }
+
+    function test_CreditRedirect_OnlyOwnerSetsConfig() public {
+        vm.prank(blacklister);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, blacklister));
+        adapter.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(adapter), escrow));
+    }
+
     function test_Roles_UseAccessControl() public {
         IAllowlist.SetAllowlistParam[] memory params = new IAllowlist.SetAllowlistParam[](1);
         params[0] = IAllowlist.SetAllowlistParam(user, true);
@@ -338,11 +354,14 @@ contract OFTControlsAdapterTest is Test {
         bytes32 role = adapter.MESSAGE_OPERATOR_ROLE();
         vm.prank(owner);
         vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, owner, role));
-        adapter.skip(PEER_EID, peer, 1);
+        adapter.nilify(PEER_EID, peer, 1, bytes32("hash"));
 
         vm.prank(messageOperator);
-        adapter.skip(PEER_EID, peer, 1);
-        assertEq(endpoint.lastChannelCall(), abi.encodeCall(OFTEndpointMock.skip, (address(adapter), PEER_EID, peer, 1)));
+        adapter.nilify(PEER_EID, peer, 1, bytes32("hash"));
+        assertEq(
+            endpoint.lastChannelCall(),
+            abi.encodeCall(OFTEndpointMock.nilify, (address(adapter), PEER_EID, peer, 1, bytes32("hash")))
+        );
     }
 
     function test_RevokePauser_RemovesPauserOnly() public {
@@ -395,16 +414,11 @@ contract OFTControlsAdapterTest is Test {
         assertEq(adapter.BLOCKED_LIB(), blockedLib);
         vm.prank(unpauser);
         adapter.blockPathway(PEER_EID);
-        assertEq(
-            endpoint.lastSendLibraryCall(),
-            abi.encodeWithSignature("setSendLibrary(address,uint32,address)", address(adapter), PEER_EID, blockedLib)
-        );
-        assertEq(
-            endpoint.lastReceiveLibraryCall(),
-            abi.encodeWithSignature(
-                "setReceiveLibrary(address,uint32,address,uint256)", address(adapter), PEER_EID, blockedLib, 0
-            )
-        );
+        assertEq(endpoint.getSendLibrary(address(adapter), PEER_EID), blockedLib);
+        (address lib, bool isDefault) = endpoint.getReceiveLibrary(address(adapter), PEER_EID);
+        assertEq(lib, blockedLib);
+        assertFalse(isDefault);
+        assertEq(endpoint.lastGracePeriod(), 0);
     }
 
     function test_BlockPathway_OnlyUnpauser() public {
@@ -415,7 +429,7 @@ contract OFTControlsAdapterTest is Test {
             vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, callers[i], role));
             adapter.blockPathway(PEER_EID);
         }
-        assertEq(endpoint.lastSendLibraryCall().length, 0);
+        assertEq(endpoint.libraryCalls(), 0);
     }
 
     function test_Constructor_RejectsZeroBlockedLib() public {

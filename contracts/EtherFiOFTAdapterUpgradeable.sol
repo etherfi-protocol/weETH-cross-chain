@@ -101,6 +101,12 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, AccessControlUpg
         return recipient == _to ? _amountLD : 0;
     }
 
+    /// @dev The adapter holds the locked weETH, so the weETH contract itself cannot be the escrow.
+    function setCreditRedirectConfig(CreditRedirectConfig calldata _config) public override {
+        if (_config.escrow == address(innerToken)) revert InvalidCreditRedirectConfig();
+        super.setCreditRedirectConfig(_config);
+    }
+
     function setOutboundRateLimits(RateLimitConfig[] calldata _rateLimitConfigs) external onlyOwner() {
         _setOutboundRateLimits(_rateLimitConfigs);
     }

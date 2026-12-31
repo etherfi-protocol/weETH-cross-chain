@@ -12,8 +12,8 @@ import {LanePause} from "./LanePause.sol";
  * @dev Wires the LayerZero 4.0.27 allowlist and credit redirect modules and the shared LanePause module into
  * the weETH OFT and adapter, behind the repo's existing roles. LayerZero's PauseByID module cannot be inherited
  * next to OpenZeppelin Pausable (both declare `Paused` and `whenNotPaused`), so lane pause is LanePause and the
- * global pause stays on OpenZeppelin Pausable. Message operator calls into the endpoint (skip, clear, nilify,
- * burn) are custom, as LayerZero's messaging channel module needs a newer OApp base than these proxies run.
+ * global pause stays on OpenZeppelin Pausable. Message operator calls into the endpoint (clear, nilify, burn)
+ * are custom, as LayerZero's messaging channel module needs a newer OApp base than these proxies run.
  * Every control is off after the upgrade: no lane is paused, the allowlist mode is Open and credit redirect
  * is disabled. Only the address zero recipient check is always on. All new state lives in namespaced (ERC-7201) storage.
  */
@@ -48,21 +48,26 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
     /// @dev Reverts unless the caller holds `role` in the concrete contract's role system.
     function _checkControlRole(ControlRole role) internal view virtual;
 
-    /// @notice Pauses a lane with the PAUSER role, unpauses it with the UNPAUSER role.
+    /// @notice Pauses a lane with the PAUSER role, unpauses it with the UNPAUSER role. Does nothing when the lane
+    /// is already in that state, so one repeated lane cannot revert a prepared batch.
     function setLanePaused(uint32 eid, bool paused) external {
         _checkControlRole(paused ? ControlRole.PAUSER : ControlRole.UNPAUSER);
-        _setLanePaused(eid, paused);
+        if (isLanePaused(eid) != paused) _setLanePaused(eid, paused);
     }
 
     /// @notice Switches the lane's send and receive library to BLOCKED_LIB, so nothing new is sent or verified
     /// on it. The UNPAUSER holds this because the LayerZero delegate is the owner timelock. There is no grace
     /// period, so the old receive library stops verifying at once. A packet verified before the switch can
-    /// still execute; pause the lane to hold it. Only the delegate can set the libraries back. Reverts with
-    /// LZ_SameValue when either side already uses BLOCKED_LIB.
+    /// still execute; pause the lane to hold it. Only the delegate can set the libraries back. A side that already
+    /// uses BLOCKED_LIB is left alone, because the endpoint reverts when a library is set to its current value.
     function blockPathway(uint32 eid) external {
         _checkControlRole(ControlRole.UNPAUSER);
-        endpoint.setSendLibrary(address(this), eid, BLOCKED_LIB);
-        endpoint.setReceiveLibrary(address(this), eid, BLOCKED_LIB, 0);
+        if (
+            endpoint.isDefaultSendLibrary(address(this), eid)
+                || endpoint.getSendLibrary(address(this), eid) != BLOCKED_LIB
+        ) endpoint.setSendLibrary(address(this), eid, BLOCKED_LIB);
+        (address receiveLib, bool isDefault) = endpoint.getReceiveLibrary(address(this), eid);
+        if (isDefault || receiveLib != BLOCKED_LIB) endpoint.setReceiveLibrary(address(this), eid, BLOCKED_LIB, 0);
     }
 
     /// @notice Blacklist or Whitelist mode needs credit redirect set first, so a blocked recipient's credit
@@ -82,16 +87,14 @@ abstract contract OFTControls is OAppCoreUpgradeable, AllowlistBaseUpgradeable, 
         _setWhitelisted(_params);
     }
 
-    /// @notice Sets the escrow and the allowlist it reads (this contract). Cannot be cleared while the allowlist
-    /// is enforced.
-    function setCreditRedirectConfig(CreditRedirectConfig calldata _config) external onlyOwner {
+    /// @notice Sets the escrow that receives a blocked recipient's credit. The allowlist must be this contract, so
+    /// the redirect and every other check read the same list, and the escrow cannot be this contract. Both zero
+    /// turns the redirect off, which is refused while the allowlist is enforced.
+    function setCreditRedirectConfig(CreditRedirectConfig calldata _config) public virtual onlyOwner {
         if (_config.escrow == address(0) && allowlistMode() != AllowlistMode.Open) revert CreditRedirectNotSet();
+        if (_config.allowlist != address(0) && _config.allowlist != address(this)) revert InvalidCreditRedirectConfig();
+        if (_config.escrow == address(this)) revert InvalidCreditRedirectConfig();
         _setCreditRedirectConfig(_config);
-    }
-
-    function skip(uint32 _srcEid, bytes32 _sender, uint64 _nonce) external {
-        _checkControlRole(ControlRole.MESSAGE_OPERATOR);
-        endpoint.skip(address(this), _srcEid, _sender, _nonce);
     }
 
     function clear(Origin calldata _origin, bytes32 _guid, bytes calldata _message) external {

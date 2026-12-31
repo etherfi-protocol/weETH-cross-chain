@@ -117,13 +117,21 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         this.sendExternal(user, 1 ether);
     }
 
-    function test_Blacklist_BlocksBlacklistedSpender() public {
+    /// @dev The allowlist checks the sender and the recipient of a transfer, not the caller of `transferFrom`.
+    function test_Blacklist_ListedSpenderStillMovesTokensBetweenUnlistedAddresses() public {
+        address third = makeAddr("third");
         _enableBlacklistMode();
         vm.prank(user);
         oft.approve(user2, 10 ether);
         _blacklist(user2);
+
         vm.prank(user2);
-        vm.expectRevert();
+        oft.transferFrom(user, third, 1 ether);
+        assertEq(oft.balanceOf(third), 1 ether);
+
+        // the listed spender cannot be the recipient
+        vm.prank(user2);
+        vm.expectRevert(abi.encodeWithSelector(IAllowlist.NotAllowlisted.selector, user2, IAllowlist.AllowlistMode.Blacklist));
         oft.transferFrom(user, user2, 1 ether);
     }
 
@@ -191,6 +199,30 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         vm.stopPrank();
     }
 
+    function test_CreditRedirect_AllowlistMustBeTheTokenItself() public {
+        address[2] memory others = [makeAddr("noCode"), address(new EtherfiOFTUpgradeable(address(endpoint), blockedLib))];
+        for (uint256 i = 0; i < others.length; i++) {
+            vm.prank(owner);
+            vm.expectRevert(ICreditRedirect.InvalidCreditRedirectConfig.selector);
+            oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(others[i], escrow));
+        }
+    }
+
+    function test_CreditRedirect_CanBeClearedWhileOpen() public {
+        vm.startPrank(owner);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(oft), escrow));
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(0), address(0)));
+        vm.stopPrank();
+        assertEq(oft.creditRedirectConfig().escrow, address(0));
+        assertEq(oft.creditRedirectConfig().allowlist, address(0));
+    }
+
+    function test_CreditRedirect_EscrowCannotBeTheTokenItself() public {
+        vm.prank(owner);
+        vm.expectRevert(ICreditRedirect.InvalidCreditRedirectConfig.selector);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(address(oft), address(oft)));
+    }
+
     function test_CreditRedirect_OnlyOwnerSetsConfig() public {
         vm.prank(blacklister);
         vm.expectRevert();
@@ -246,15 +278,32 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         oft.setLanePaused(PEER_EID, false);
     }
 
-    function test_LanePause_SameStateReverts() public {
+    function test_LanePause_SameStateDoesNothing() public {
+        vm.recordLogs();
         vm.prank(unpauser);
-        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePauseUnchanged.selector, PEER_EID, false));
         oft.setLanePaused(PEER_EID, false);
+        assertEq(vm.getRecordedLogs().length, 0, "unpausing an open lane emitted an event");
+        assertFalse(oft.isLanePaused(PEER_EID));
+
         vm.startPrank(pauser);
         oft.setLanePaused(PEER_EID, true);
-        vm.expectRevert(abi.encodeWithSelector(LanePause.LanePauseUnchanged.selector, PEER_EID, true));
+        vm.recordLogs();
         oft.setLanePaused(PEER_EID, true);
         vm.stopPrank();
+        assertEq(vm.getRecordedLogs().length, 0, "pausing a paused lane emitted an event");
+        assertTrue(oft.isLanePaused(PEER_EID));
+    }
+
+    function test_LanePause_SameStateStillNeedsTheRole() public {
+        vm.startPrank(user);
+        vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+        oft.setLanePaused(PEER_EID, false);
+        vm.stopPrank();
+        vm.prank(pauser);
+        oft.setLanePaused(PEER_EID, true);
+        vm.prank(user);
+        vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
+        oft.setLanePaused(PEER_EID, true);
     }
 
     function test_LanePause_StorageSlotIsTheSharedNamespace() public {
@@ -288,14 +337,12 @@ contract OFTControlsL2Test is OFTControlsL2Base {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // message operator: skip, clear, nilify, burn
+    // message operator: clear, nilify, burn
     // ---------------------------------------------------------------------------------------------
 
     function test_MessageOperator_CallsReachTheEndpointAsTheOApp() public {
         Origin memory origin = Origin(PEER_EID, peer, 7);
         vm.startPrank(messageOperator);
-        oft.skip(PEER_EID, peer, 7);
-        assertEq(endpoint.lastChannelCall(), abi.encodeCall(OFTEndpointMock.skip, (address(oft), PEER_EID, peer, 7)));
         oft.clear(origin, bytes32("guid"), hex"beef");
         assertEq(
             endpoint.lastChannelCall(),
@@ -319,8 +366,6 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         address[3] memory others = [owner, pauser, user];
         for (uint256 i = 0; i < others.length; i++) {
             vm.startPrank(others[i]);
-            vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
-            oft.skip(PEER_EID, peer, 7);
             vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
             oft.clear(origin, bytes32("guid"), hex"beef");
             vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
@@ -409,20 +454,64 @@ contract OFTControlsL2Test is OFTControlsL2Base {
         assertTrue(oft.hasRole(pauser, oft.PAUSER_ROLE()));
     }
 
+    /// @dev skip stays with the LayerZero delegate, which calls the endpoint directly.
+    function test_MessageOperator_HasNoSkip() public {
+        vm.prank(messageOperator);
+        (bool ok, ) = address(oft).call(abi.encodeWithSignature("skip(uint32,bytes32,uint64)", PEER_EID, peer, 7));
+        assertFalse(ok);
+    }
+
+    function _assertBlocked() internal view {
+        assertEq(endpoint.getSendLibrary(address(oft), PEER_EID), blockedLib, "send library");
+        (address lib, bool isDefault) = endpoint.getReceiveLibrary(address(oft), PEER_EID);
+        assertEq(lib, blockedLib, "receive library");
+        assertFalse(isDefault, "receive library is the default");
+    }
+
     function test_BlockPathway_SetsBlockedLibAsTheOApp() public {
         assertEq(oft.BLOCKED_LIB(), blockedLib);
         vm.prank(unpauser);
         oft.blockPathway(PEER_EID);
-        assertEq(
-            endpoint.lastSendLibraryCall(),
-            abi.encodeWithSignature("setSendLibrary(address,uint32,address)", address(oft), PEER_EID, blockedLib)
-        );
-        assertEq(
-            endpoint.lastReceiveLibraryCall(),
-            abi.encodeWithSignature(
-                "setReceiveLibrary(address,uint32,address,uint256)", address(oft), PEER_EID, blockedLib, 0
-            )
-        );
+        _assertBlocked();
+        assertEq(endpoint.lastGracePeriod(), 0);
+        assertEq(endpoint.libraryCalls(), 2);
+    }
+
+    function test_BlockPathway_OneSideAlreadyBlocked() public {
+        vm.prank(address(oft));
+        endpoint.setSendLibrary(address(oft), PEER_EID, blockedLib);
+        vm.prank(unpauser);
+        oft.blockPathway(PEER_EID);
+        _assertBlocked();
+        assertEq(endpoint.libraryCalls(), 2, "only the receive side changed");
+    }
+
+    function test_BlockPathway_ReceiveSideAlreadyBlocked() public {
+        vm.prank(address(oft));
+        endpoint.setReceiveLibrary(address(oft), PEER_EID, blockedLib, 0);
+        vm.prank(unpauser);
+        oft.blockPathway(PEER_EID);
+        _assertBlocked();
+        assertEq(endpoint.libraryCalls(), 2, "only the send side changed");
+    }
+
+    function test_BlockPathway_TwiceDoesNothing() public {
+        vm.startPrank(unpauser);
+        oft.blockPathway(PEER_EID);
+        oft.blockPathway(PEER_EID);
+        vm.stopPrank();
+        assertEq(endpoint.libraryCalls(), 2);
+    }
+
+    /// @dev A library the OApp pinned itself is replaced too, not only the default.
+    function test_BlockPathway_ReplacesPinnedLibraries() public {
+        vm.startPrank(address(oft));
+        endpoint.setSendLibrary(address(oft), PEER_EID, makeAddr("send302"));
+        endpoint.setReceiveLibrary(address(oft), PEER_EID, makeAddr("receive302"), 0);
+        vm.stopPrank();
+        vm.prank(unpauser);
+        oft.blockPathway(PEER_EID);
+        _assertBlocked();
     }
 
     function test_BlockPathway_OnlyUnpauser() public {
@@ -432,7 +521,7 @@ contract OFTControlsL2Test is OFTControlsL2Base {
             vm.expectRevert(EnumerableRoles.EnumerableRolesUnauthorized.selector);
             oft.blockPathway(PEER_EID);
         }
-        assertEq(endpoint.lastSendLibraryCall().length, 0);
+        assertEq(endpoint.libraryCalls(), 0);
     }
 
     function test_Constructor_RejectsZeroBlockedLib() public {

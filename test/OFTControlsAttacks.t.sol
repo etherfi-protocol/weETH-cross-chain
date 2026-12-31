@@ -44,7 +44,7 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
         calls[n++] = abi.encodeCall(
             OFTControls.setCreditRedirectConfig, (ICreditRedirect.CreditRedirectConfig(address(oft), attacker))
         );
-        calls[n++] = abi.encodeCall(OFTControls.skip, (PEER_EID, peer, 1));
+        calls[n++] = abi.encodeCall(OFTControls.blockPathway, (PEER_EID));
         calls[n++] = abi.encodeCall(OFTControls.clear, (Origin(PEER_EID, peer, 1), bytes32(0), ""));
         calls[n++] = abi.encodeCall(OFTControls.nilify, (PEER_EID, peer, 1, bytes32(0)));
         calls[n++] = abi.encodeCall(OFTControls.burn, (PEER_EID, peer, 1, bytes32(0)));
@@ -75,8 +75,8 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
         assertFalse(ok, "blacklister whitelisted");
         (ok, ) = address(oft).call(abi.encodeCall(OFTControls.setLanePaused, (PEER_EID, true)));
         assertFalse(ok, "blacklister paused a lane");
-        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.skip, (PEER_EID, peer, 1)));
-        assertFalse(ok, "blacklister skipped a message");
+        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.nilify, (PEER_EID, peer, 1, bytes32(0))));
+        assertFalse(ok, "blacklister nilified a message");
         (ok, ) = address(oft).call(abi.encodeCall(EnumerableRoles.setRole, (blacklister, 1, true)));
         assertFalse(ok, "blacklister granted itself a role");
         vm.stopPrank();
@@ -91,12 +91,12 @@ contract OFTControlsAttacksTest is OFTControlsL2Base {
         assertFalse(ok, "message operator paused a lane");
         vm.stopPrank();
 
-        // pauser cannot unpause or skip messages
+        // pauser cannot unpause or touch messages
         vm.startPrank(pauser);
         (ok, ) = address(oft).call(abi.encodeCall(EtherfiOFTUpgradeable.unpauseBridge, ()));
         assertFalse(ok, "pauser unpaused");
-        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.skip, (PEER_EID, peer, 1)));
-        assertFalse(ok, "pauser skipped a message");
+        (ok, ) = address(oft).call(abi.encodeCall(OFTControls.nilify, (PEER_EID, peer, 1, bytes32(0))));
+        assertFalse(ok, "pauser nilified a message");
         vm.stopPrank();
 
         // whitelister cannot blacklist

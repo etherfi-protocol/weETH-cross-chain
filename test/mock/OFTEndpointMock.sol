@@ -6,9 +6,9 @@ import {MessagingParams, MessagingFee, MessagingReceipt, Origin} from "@layerzer
 /**
  * @title OFTEndpointMock
  * @dev Endpoint mock that accepts OFT sends and records the last message, so unit tests can run
- * the full `send` path without LayerZero libraries. It also records the last skip, clear, nilify or burn
- * call, and the last send or receive library change, and like EndpointV2 accepts them only from the OApp
- * itself.
+ * the full `send` path without LayerZero libraries. It also records the last clear, nilify or burn
+ * call and keeps the OApp's send and receive libraries. Like EndpointV2 it accepts these calls only from the
+ * OApp itself and reverts when a library is set to its current value.
  */
 contract OFTEndpointMock {
     uint32 public immutable eid;
@@ -18,13 +18,17 @@ contract OFTEndpointMock {
     uint32 public lastDstEid;
     bytes public lastMessage;
     bytes public lastChannelCall;
-    bytes public lastSendLibraryCall;
-    bytes public lastReceiveLibraryCall;
+    address public constant DEFAULT_LIBRARY = address(0xDEF);
+    mapping(uint32 => address) internal sendLibrary;
+    mapping(uint32 => address) internal receiveLibrary;
+    uint256 public lastGracePeriod;
+    uint256 public libraryCalls;
 
     address public lastComposeTo;
     bytes public lastComposeMessage;
 
     error Unauthorized();
+    error LZ_SameValue();
 
     constructor(uint32 _eid) {
         eid = _eid;
@@ -48,10 +52,6 @@ contract OFTEndpointMock {
         lastComposeMessage = _message;
     }
 
-    function skip(address _oapp, uint32, bytes32, uint64) external {
-        _record(_oapp);
-    }
-
     function clear(address _oapp, Origin calldata, bytes32, bytes calldata) external {
         _record(_oapp);
     }
@@ -64,14 +64,31 @@ contract OFTEndpointMock {
         _record(_oapp);
     }
 
-    function setSendLibrary(address _oapp, uint32, address) external {
+    function setSendLibrary(address _oapp, uint32 _eid, address _lib) external {
         if (msg.sender != _oapp) revert Unauthorized();
-        lastSendLibraryCall = msg.data;
+        if (sendLibrary[_eid] == _lib) revert LZ_SameValue();
+        sendLibrary[_eid] = _lib;
+        libraryCalls++;
     }
 
-    function setReceiveLibrary(address _oapp, uint32, address, uint256) external {
+    function setReceiveLibrary(address _oapp, uint32 _eid, address _lib, uint256 _gracePeriod) external {
         if (msg.sender != _oapp) revert Unauthorized();
-        lastReceiveLibraryCall = msg.data;
+        if (receiveLibrary[_eid] == _lib) revert LZ_SameValue();
+        receiveLibrary[_eid] = _lib;
+        lastGracePeriod = _gracePeriod;
+        libraryCalls++;
+    }
+
+    function isDefaultSendLibrary(address, uint32 _eid) external view returns (bool) {
+        return sendLibrary[_eid] == address(0);
+    }
+
+    function getSendLibrary(address, uint32 _eid) external view returns (address) {
+        return sendLibrary[_eid] == address(0) ? DEFAULT_LIBRARY : sendLibrary[_eid];
+    }
+
+    function getReceiveLibrary(address, uint32 _eid) external view returns (address, bool) {
+        return receiveLibrary[_eid] == address(0) ? (DEFAULT_LIBRARY, true) : (receiveLibrary[_eid], false);
     }
 
     function _record(address _oapp) internal {
