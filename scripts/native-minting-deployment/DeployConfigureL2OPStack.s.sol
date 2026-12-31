@@ -37,7 +37,7 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
     ICreate3Deployer private CREATE3 = ICreate3Deployer(L2_CREATE3_DEPLOYER);
 
     function getTargetChain() internal view returns (ConfigPerL2 storage) {
-        string memory chain = vm.envString("TARGET_CHAIN");
+        string memory chain = _targetChain();
         bytes32 chainHash = keccak256(bytes(chain));
 
 
@@ -50,6 +50,11 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
 
     function getSalt(string memory label) internal pure returns (bytes32) {
         return keccak256(bytes(label));
+    }
+
+    /// @dev No default: the bounds must sit close to the live rate, so the operator passes them per deployment.
+    function _rateBounds() internal view virtual returns (uint128 minRate, uint128 maxRate) {
+        return (SafeCast.toUint128(vm.envUint("MIN_RATE")), SafeCast.toUint128(vm.envUint("MAX_RATE")));
     }
 
     function deployExchangeRateProvider(ConfigPerL2 storage config) internal returns (address) {
@@ -72,12 +77,8 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
 
         EtherfiL2ExchangeRateProvider provider = EtherfiL2ExchangeRateProvider(proxy);
         provider.setRateParameters(Constants.ETH_ADDRESS, config.L2_PRICE_ORACLE, 0, L2_PRICE_ORACLE_HEART_BEAT);
-        // No default: the bounds must sit close to the live rate, so the operator passes them per deployment.
-        provider.setRateBounds(
-            Constants.ETH_ADDRESS,
-            SafeCast.toUint128(vm.envUint("MIN_RATE")),
-            SafeCast.toUint128(vm.envUint("MAX_RATE"))
-        );
+        (uint128 minRate, uint128 maxRate) = _rateBounds();
+        provider.setRateBounds(Constants.ETH_ADDRESS, minRate, maxRate);
         provider.transferOwnership(L2_TIMELOCK);
 
         return proxy;

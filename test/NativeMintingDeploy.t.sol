@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "forge-std/Test.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
 import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
@@ -21,18 +21,31 @@ interface IDelegates {
 abstract contract InkTarget is L2Constants {
     ICreateX private constant CREATEX = ICreateX(L2_CREATE3_DEPLOYER);
 
+    function _targetChain() internal pure virtual override returns (string memory) {
+        return "ink";
+    }
+
     function predict(string memory label) public view returns (address) {
         return CREATEX.computeCreate3Address(keccak256(abi.encode(keccak256(bytes(label)))));
     }
 }
 
 contract L2Harness is DeployConfigureL2OPStack, InkTarget {
-    constructor() {
-        INK.NAME = "test-ink";
+    /// @param name Prefix of the files the script writes, one per test because tests run in parallel
+    constructor(string memory name) {
+        INK.NAME = name;
         INK.L2_SYNC_POOL = predict("L2SyncPool");
         INK.L2_SYNC_POOL_RATE_LIMITER = predict("BucketRateLimiter");
         INK.L2_EXCHANGE_RATE_PROVIDER = predict("ExchangeRateProvider");
         INK.L1_RECEIVER = address(0xBEEF01);
+    }
+
+    function _rateBounds() internal pure override returns (uint128 minRate, uint128 maxRate) {
+        return (1 ether, 1.5 ether);
+    }
+
+    function _targetChain() internal pure override(L2Constants, InkTarget) returns (string memory) {
+        return InkTarget._targetChain();
     }
 
     function ink() external view returns (ConfigPerL2 memory) {
@@ -46,6 +59,10 @@ contract L2Harness is DeployConfigureL2OPStack, InkTarget {
 
 /// @dev Builds the minter grant for a chain whose sync pool is live.
 contract GrantHarness is DeployConfigureL2OPStack {
+    function _targetChain() internal pure override returns (string memory) {
+        return "op";
+    }
+
     function op() external view returns (ConfigPerL2 memory) {
         return OP;
     }
@@ -67,6 +84,10 @@ contract L1Harness is DeployConfigureL1OPStack, InkTarget {
         INK.L2_SYNC_POOL = l2SyncPool;
     }
 
+    function _targetChain() internal pure override(L2Constants, InkTarget) returns (string memory) {
+        return InkTarget._targetChain();
+    }
+
     function ink() external view returns (ConfigPerL2 memory) {
         return INK;
     }
@@ -74,9 +95,9 @@ contract L1Harness is DeployConfigureL1OPStack, InkTarget {
 
 /**
  * @dev Runs the deployment scripts for a chain that has no native minting yet and checks who controls the result.
- * Needs INK_FORK_RPC, OP_FORK_RPC and L1_FORK_RPC. A test is skipped when its RPC is not set.
+ * Reads WEETH_RPC_<chain>, or the registry RPC.
  */
-contract NativeMintingDeployTest is Test {
+contract NativeMintingDeployTest is ChainFork {
     address constant L1_TIMELOCK = 0x9f26d4C958fD811A1F59B01B86Be7dFFc9d20761;
     address constant L2_TIMELOCK = 0x851Dd540f4D2Ec78120De0a0cc87B21EdE5Df5C6;
     address constant L1_SYNC_POOL = 0xD789870beA40D056A4d26055d0bEFcC8755DA146;
@@ -86,17 +107,11 @@ contract NativeMintingDeployTest is Test {
     uint32 constant ULN_CONFIG = 2;
     bytes32 constant ADMIN_SLOT = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
 
-    function setUp() public {
-        vm.setEnv("TARGET_CHAIN", "ink");
-        vm.setEnv("MIN_RATE", "1000000000000000000");
-        vm.setEnv("MAX_RATE", "1500000000000000000");
-    }
-
     function test_l2_contracts_belong_to_the_timelock() public {
-        _fork("INK_FORK_RPC");
+        _fork("ink");
         vm.deal(DEPLOYER, 1 ether);
 
-        L2Harness script = _inkScript();
+        L2Harness script = _inkScript("test-ink-owners");
         _run(script);
         ConfigPerL2 memory c = script.ink();
 
@@ -117,9 +132,9 @@ contract NativeMintingDeployTest is Test {
 
     /// @dev A second run finds the pool at its address. It may only write a grant for the pool this repo builds.
     function test_a_sync_pool_with_other_code_gets_no_minter_grant() public {
-        _fork("INK_FORK_RPC");
+        _fork("ink");
         vm.deal(DEPLOYER, 1 ether);
-        L2Harness script = _inkScript();
+        L2Harness script = _inkScript("test-ink-code");
         _run(script);
         script.requireExpectedSyncPool();
 
@@ -133,7 +148,7 @@ contract NativeMintingDeployTest is Test {
 
     /// @dev L2Constants names an earlier Safe for OP. The batches must come from the one the timelock accepts.
     function test_op_grant_comes_from_the_safe_that_controls_the_timelock() public {
-        _fork("OP_FORK_RPC");
+        _fork("op");
         GrantHarness script = new GrantHarness();
         address safe = script.timelockSafe();
         assertEq(safe, 0x7a00657a45420044bc526B90Ad667aFfaee0A868, "Safe");
@@ -152,7 +167,7 @@ contract NativeMintingDeployTest is Test {
     }
 
     function test_l1_contracts_belong_to_the_timelock() public {
-        _fork("L1_FORK_RPC");
+        _fork("ethereum");
         vm.deal(DEPLOYER, 1 ether);
 
         L1Harness script = new L1Harness(address(0xBEEF02));
@@ -185,8 +200,8 @@ contract NativeMintingDeployTest is Test {
         );
     }
 
-    function _inkScript() internal returns (L2Harness script) {
-        script = new L2Harness();
+    function _inkScript(string memory name) internal returns (L2Harness script) {
+        script = new L2Harness(name);
         // The Ink weETH/eETH feed has not updated since June 2026, so the provider rejects its live answer.
         vm.mockCall(
             script.ink().L2_PRICE_ORACLE,
@@ -197,14 +212,9 @@ contract NativeMintingDeployTest is Test {
 
     function _run(L2Harness script) internal {
         script.run();
-        _removeOutput("test-ink_L2_GrantMinter_Schedule.json");
-        _removeOutput("test-ink_L2_GrantMinter_Execute.json");
-    }
-
-    function _fork(string memory rpcEnv) private {
-        string memory rpc = vm.envOr(rpcEnv, string(""));
-        vm.skip(bytes(rpc).length == 0);
-        vm.createSelectFork(rpc);
+        string memory name = script.ink().NAME;
+        _removeOutput(string.concat(name, "_L2_GrantMinter_Schedule.json"));
+        _removeOutput(string.concat(name, "_L2_GrantMinter_Execute.json"));
     }
 
     function _removeOutput(string memory file) private {
