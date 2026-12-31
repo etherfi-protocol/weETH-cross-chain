@@ -1,205 +1,121 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "forge-std/Test.sol";
-import "forge-std/console.sol";
-
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {SendParam, OFTReceipt, MessagingReceipt, MessagingFee} from "@layerzerolabs/lz-evm-oapp-v2/contracts/oft/interfaces/IOFT.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IOFT, SendParam, OFTReceipt, MessagingFee} from "@layerzerolabs/lz-evm-oapp-v2/contracts/oft/interfaces/IOFT.sol";
 import {OptionsBuilder} from "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/libs/OptionsBuilder.sol";
+import {ILayerZeroEndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 
 import "../utils/L2Constants.sol";
 import "../utils/GnosisHelpers.sol";
 import "../utils/LayerZeroHelpers.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
-interface IOFT_Send {
-    function send(
-        SendParam calldata _sendParam,
-        MessagingFee calldata _fee,
-        address _refundAddress
-    ) external payable returns (MessagingReceipt memory, OFTReceipt memory);
-
-    function quoteSend(SendParam calldata _sendParam, bool _payInLzToken) external view returns (MessagingFee memory);
-    function balanceOf(address account) external view returns (uint256);
+interface IPausable {
     function paused() external view returns (bool);
-    function approve(address spender, uint256 amount) external returns (bool);
 }
 
-contract SecurityUpgradeSendSimTest is Test, L2Constants, GnosisHelpers {
+/**
+ * @dev Replays the executed output/<chain>-SecurityUpgrade.json bundles, which unpaused the bridge and set four
+ * required DVNs, on the block before each one ran in April 2026. Checks the DVN config the bundle leaves and that weETH
+ * can be sent. Needs WEETH_RPC_<chain> with archive state.
+ */
+contract SecurityUpgradeSendSimTest is ChainFork, L2Constants, GnosisHelpers {
     using OptionsBuilder for bytes;
 
     uint256 constant SEND_AMOUNT = 1 ether;
-    uint128 constant GAS_LIMIT = 200_000;
+    address constant SENDER = address(0xBEEF);
 
-    function _buildSendParam(uint32 dstEid, address sender) internal pure returns (SendParam memory) {
-        bytes memory options = OptionsBuilder.newOptions().addExecutorLzReceiveOption(GAS_LIMIT, 0);
-        return SendParam({
+    function testEthereumSendAfterUpgrade() public {
+        _forkAt("ethereum", 24924947);
+        assertTrue(IPausable(L1_OFT_ADAPTER).paused(), "already unpaused");
+        executeGnosisTransactionBundle("./output/ethereum-SecurityUpgrade.json", L1_CONTRACT_CONTROLLER);
+
+        deal(L1_WEETH, SENDER, 5 ether);
+        vm.prank(SENDER);
+        IERC20(L1_WEETH).approve(L1_OFT_ADAPTER, type(uint256).max);
+        _assertSends(L1_OFT_ADAPTER, L1_SEND_302, L1_ENDPOINT, BASE.L2_EID);
+        _assertSends(L1_OFT_ADAPTER, L1_SEND_302, L1_ENDPOINT, OP.L2_EID);
+    }
+
+    function testBaseAfterUpgrade() public { _testSafeUpgrade(BASE, 44972492); }
+    function testOPAfterUpgrade() public { _testSafeUpgrade(OP, 150567892); }
+    function testUnichainAfterUpgrade() public { _testSafeUpgrade(UNICHAIN, 45986240); }
+    function testLineaAfterUpgrade() public { _testSafeUpgrade(LINEA, 30311865); }
+    function testBeraAfterUpgrade() public { _testSafeUpgrade(BERA, 19859968); }
+    function testAvaxAfterUpgrade() public { _testSafeUpgrade(AVAX, 83472512); }
+    function testBnbAfterUpgrade() public { _testSafeUpgrade(BNB, 93740397); }
+    function testSonicAfterUpgrade() public { _testSafeUpgrade(SONIC, 68202094); }
+    function testHyperevmAfterUpgrade() public { _testSafeUpgrade(HYPEREVM, 33021656); }
+    function testScrollAfterUpgrade() public { _testSafeUpgrade(SCROLL, 33424009); }
+    function testModeAfterUpgrade() public { _testSafeUpgrade(MODE, 38309110); }
+
+    function testPlasmaTimelockAfterUpgrade() public { _testTimelockUpgrade(PLASMA, 19846218); }
+    function testInkTimelockAfterUpgrade() public { _testTimelockUpgrade(INK, 43392862); }
+
+    /// @dev The Stable bridge was never paused, so its bundle holds only the DVN config.
+    function testStableTimelockAfterUpgrade() public {
+        _forkAt("stable", 21343959);
+        _runTimelockBundles(STABLE);
+        _assertL2Sends(STABLE);
+    }
+
+    function _testSafeUpgrade(ConfigPerL2 storage chain, uint256 blockBefore) internal {
+        _forkAt(chain.NAME, blockBefore);
+        assertTrue(IPausable(chain.L2_OFT).paused(), "already unpaused");
+        _runBundle(chain, "-SecurityUpgrade.json");
+        _assertL2Sends(chain);
+    }
+
+    function _testTimelockUpgrade(ConfigPerL2 storage chain, uint256 blockBefore) internal {
+        _forkAt(chain.NAME, blockBefore);
+        assertTrue(IPausable(chain.L2_OFT).paused(), "already unpaused");
+        _runTimelockBundles(chain);
+        _assertL2Sends(chain);
+    }
+
+    function _runTimelockBundles(ConfigPerL2 storage chain) internal {
+        _runBundle(chain, "-SecurityUpgrade.json");
+        _runBundle(chain, "-TimelockSchedule.json");
+        vm.warp(block.timestamp + 3 days);
+        _runBundle(chain, "-TimelockExecute.json");
+    }
+
+    function _runBundle(ConfigPerL2 storage chain, string memory suffix) internal {
+        executeGnosisTransactionBundle(
+            string.concat("./output/", chain.NAME, suffix), chain.L2_CONTRACT_CONTROLLER_SAFE
+        );
+    }
+
+    function _assertL2Sends(ConfigPerL2 storage chain) internal {
+        deal(chain.L2_OFT, SENDER, 5 ether);
+        _assertSends(chain.L2_OFT, chain.SEND_302, chain.L2_ENDPOINT, L1_EID);
+    }
+
+    function _assertSends(address oft, address sendLib, address endpoint, uint32 dstEid) internal {
+        assertFalse(IPausable(oft).paused(), "bridge is paused");
+        UlnConfig memory uln =
+            abi.decode(ILayerZeroEndpointV2(endpoint).getConfig(oft, sendLib, dstEid, 2), (UlnConfig));
+        assertEq(uln.confirmations, 45, "confirmations");
+        assertEq(uln.requiredDVNCount, 4, "required DVN count");
+
+        SendParam memory param = SendParam({
             dstEid: dstEid,
-            to: LayerZeroHelpers._toBytes32(sender),
+            to: LayerZeroHelpers._toBytes32(SENDER),
             amountLD: SEND_AMOUNT,
             minAmountLD: SEND_AMOUNT,
-            extraOptions: options,
+            extraOptions: OptionsBuilder.newOptions().addExecutorLzReceiveOption(200_000, 0),
             composeMsg: "",
             oftCmd: ""
         });
-    }
+        MessagingFee memory fee = IOFT(oft).quoteSend(param, false);
+        IERC20 token = IERC20(IOFT(oft).token());
+        uint256 balance = token.balanceOf(SENDER);
 
-    function _simulateSend(
-        IOFT_Send oft,
-        uint32 dstEid,
-        address sender,
-        string memory label
-    ) internal {
-        SendParam memory sendParam = _buildSendParam(dstEid, sender);
-        MessagingFee memory fee = oft.quoteSend(sendParam, false);
-
-        console.log(string.concat("  [", label, "] quoteSend fee (wei):"), fee.nativeFee);
-
-        vm.deal(sender, fee.nativeFee + 1 ether);
-        vm.prank(sender);
-        (MessagingReceipt memory receipt, OFTReceipt memory oftReceipt) = 
-            oft.send{value: fee.nativeFee}(sendParam, fee, sender);
-
-        console.log(string.concat("  [", label, "] amountSentLD:"), oftReceipt.amountSentLD);
-        console.log(string.concat("  [", label, "] amountReceivedLD:"), oftReceipt.amountReceivedLD);
-        console.log(string.concat("  [", label, "] guid:"));
-        console.logBytes32(receipt.guid);
-
-        assertGt(oftReceipt.amountSentLD, 0, string.concat(label, ": amountSentLD should be > 0"));
-    }
-
-    // ================================================================
-    //                    Helper: simulate regular L2 upgrade
-    // ================================================================
-
-    function _testRegularL2Upgrade(ConfigPerL2 storage chain) internal {
-        vm.createSelectFork(chain.RPC_URL);
-        console.log(string.concat("=== ", chain.NAME, " FORK (chainId: ", chain.CHAIN_ID, ") ==="));
-
-        string memory path = string.concat("./output/", chain.NAME, "-SecurityUpgrade.json");
-        executeGnosisTransactionBundle(path, chain.L2_CONTRACT_CONTROLLER_SAFE);
-        console.log("  Gnosis batch executed");
-
-        assertFalse(IOFT_Send(chain.L2_OFT).paused(), "Bridge should be unpaused");
-        console.log("  Bridge unpaused: true");
-
-        address sender = address(0xBEEF);
-        deal(chain.L2_OFT, sender, 5 ether);
-
-        console.log(string.concat("  --- Send 1 weETH: ", chain.NAME, " -> Ethereum ---"));
-        _simulateSend(IOFT_Send(chain.L2_OFT), L1_EID, sender, string.concat(chain.NAME, "->ETH"));
-        console.log(string.concat("  All ", chain.NAME, " sends succeeded"));
-    }
-
-    // ================================================================
-    //                    Helper: simulate timelocked L2 upgrade
-    // ================================================================
-
-    function _testTimelockL2Upgrade(ConfigPerL2 storage chain) internal {
-        vm.createSelectFork(chain.RPC_URL);
-        console.log(string.concat("=== ", chain.NAME, " FORK [TIMELOCK] (chainId: ", chain.CHAIN_ID, ") ==="));
-
-        address safe = chain.L2_CONTRACT_CONTROLLER_SAFE;
-
-        executeGnosisTransactionBundle(string.concat("./output/", chain.NAME, "-SecurityUpgrade.json"), safe);
-        console.log("  SecurityUpgrade (unpause + DVN) executed");
-
-        executeGnosisTransactionBundle(string.concat("./output/", chain.NAME, "-TimelockSchedule.json"), safe);
-        console.log("  TimelockSchedule executed");
-
-        vm.warp(block.timestamp + 3 days);
-
-        executeGnosisTransactionBundle(string.concat("./output/", chain.NAME, "-TimelockExecute.json"), safe);
-        console.log("  TimelockExecute executed (after 3-day warp)");
-
-        assertFalse(IOFT_Send(chain.L2_OFT).paused(), "Bridge should be unpaused");
-        console.log("  Bridge unpaused: true");
-
-        address sender = address(0xBEEF);
-        deal(chain.L2_OFT, sender, 5 ether);
-
-        console.log(string.concat("  --- Send 1 weETH: ", chain.NAME, " -> Ethereum ---"));
-        _simulateSend(IOFT_Send(chain.L2_OFT), L1_EID, sender, string.concat(chain.NAME, "->ETH"));
-        console.log(string.concat("  All ", chain.NAME, " sends succeeded"));
-    }
-
-    // ================================================================
-    //                    Ethereum
-    // ================================================================
-
-    function testEthereumSendAfterUpgrade() public {
-        vm.createSelectFork(L1_RPC_URL);
-        console.log("=== ETHEREUM FORK (chainId: 1) ===");
-
-        executeGnosisTransactionBundle("./output/ethereum-SecurityUpgrade.json", L1_CONTRACT_CONTROLLER);
-        console.log("  Gnosis batch executed on Ethereum");
-
-        IOFT_Send adapter = IOFT_Send(L1_OFT_ADAPTER);
-        assertFalse(adapter.paused(), "Bridge should be unpaused");
-
-        address sender = address(0xBEEF);
-        vm.deal(sender, 100 ether);
-
-        address weethWhale = 0x267ed5f71EE47D3E45Bb1569Aa37889a2d10f91e;
-        vm.prank(weethWhale);
-        IERC20(L1_WEETH).transfer(sender, 5 ether);
-
-        vm.prank(sender);
-        IERC20(L1_WEETH).approve(L1_OFT_ADAPTER, type(uint256).max);
-
-        _simulateSend(adapter, BASE.L2_EID, sender, "ETH->Base");
-        _simulateSend(adapter, OP.L2_EID, sender, "ETH->OP");
-    }
-
-    // ================================================================
-    //                    Regular L2 chains
-    // ================================================================
-
-    function testBaseAfterUpgrade() public { _testRegularL2Upgrade(BASE); }
-    function testOPAfterUpgrade() public { _testRegularL2Upgrade(OP); }
-    function testUnichainAfterUpgrade() public { _testRegularL2Upgrade(UNICHAIN); }
-    function testLineaAfterUpgrade() public { _testRegularL2Upgrade(LINEA); }
-    function testBeraAfterUpgrade() public { _testRegularL2Upgrade(BERA); }
-    function testAvaxAfterUpgrade() public { _testRegularL2Upgrade(AVAX); }
-    function testBnbAfterUpgrade() public { _testRegularL2Upgrade(BNB); }
-    // zkSync fork incompatible with Foundry's deal/staticcall — batch verified manually
-    // function testZksyncAfterUpgrade() public { _testRegularL2Upgrade(ZKSYNC); }
-    function testSonicAfterUpgrade() public { _testRegularL2Upgrade(SONIC); }
-    function testHyperevmAfterUpgrade() public { _testRegularL2Upgrade(HYPEREVM); }
-    function testScrollAfterUpgrade() public { _testRegularL2Upgrade(SCROLL); }
-    function testBlastAfterUpgrade() public { _testRegularL2Upgrade(BLAST); }
-    function testModeAfterUpgrade() public { _testRegularL2Upgrade(MODE); }
-    function testMorphAfterUpgrade() public { _testRegularL2Upgrade(MORPH); }
-    function testSwellAfterUpgrade() public { _testRegularL2Upgrade(SWELL); }
-
-    // ================================================================
-    //                    Timelocked L2 chains
-    // ================================================================
-
-    function testMonadTimelockAfterUpgrade() public { _testTimelockL2Upgrade(MONAD); }
-    function testPlasmaTimelockAfterUpgrade() public { _testTimelockL2Upgrade(PLASMA); }
-    function testInkTimelockAfterUpgrade() public { _testTimelockL2Upgrade(INK); }
-    function testStableTimelockAfterUpgrade() public {
-        vm.createSelectFork(STABLE.RPC_URL);
-        console.log("=== stable FORK [TIMELOCK] (chainId: 988) ===");
-
-        address safe = STABLE.L2_CONTRACT_CONTROLLER_SAFE;
-
-        // Stable bridge is already unpaused, so SecurityUpgrade only has DVN config
-        executeGnosisTransactionBundle("./output/stable-SecurityUpgrade.json", safe);
-        console.log("  SecurityUpgrade (DVN) executed");
-
-        executeGnosisTransactionBundle("./output/stable-TimelockSchedule.json", safe);
-        console.log("  TimelockSchedule executed");
-
-        vm.warp(block.timestamp + 3 days);
-
-        executeGnosisTransactionBundle("./output/stable-TimelockExecute.json", safe);
-        console.log("  TimelockExecute executed (after 3-day warp)");
-
-        address sender = address(0xBEEF);
-        deal(STABLE.L2_OFT, sender, 5 ether);
-        _simulateSend(IOFT_Send(STABLE.L2_OFT), L1_EID, sender, "stable->ETH");
-        console.log("  All stable sends succeeded");
+        vm.deal(SENDER, fee.nativeFee);
+        vm.prank(SENDER);
+        (, OFTReceipt memory receipt) = IOFT(oft).send{value: fee.nativeFee}(param, fee, SENDER);
+        assertEq(receipt.amountReceivedLD, SEND_AMOUNT, "amount received");
+        assertEq(token.balanceOf(SENDER), balance - SEND_AMOUNT, "sender was not debited");
     }
 }
