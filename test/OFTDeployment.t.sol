@@ -12,6 +12,7 @@ import { SendParam } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oft/interface
 import "../contracts/EtherfiOFTUpgradeable.sol";
 import "../utils/L2Constants.sol";
 import "../utils/LayerZeroHelpers.sol";
+import {DeliveryGas} from "../utils/DeliveryGas.sol";
 
 import "forge-std/Test.sol";
 
@@ -62,8 +63,8 @@ contract OFTDeploymentTest is Test, L2Constants {
             assertEq(outLimit,  peerLimit);
             assertEq(outWindow, peerWindow);
 
-            assertEq(oft.enforcedOptions(peerEid, 1), hex"00030100110100000000000000000000000000029810");
-            assertEq(oft.enforcedOptions(peerEid, 2), hex"00030100110100000000000000000000000000029810");
+            assertEq(oft.enforcedOptions(peerEid, 1), DeliveryGas.options(peerEid));
+            assertEq(oft.enforcedOptions(peerEid, 2), DeliveryGas.options(peerEid));
 
             assertEq(endpoint.getConfig(DEPLOYMENT_OFT, DEPLOYMENT_SEND_LIB_302,    peerEid, 2), expectedUln);
             assertEq(endpoint.getConfig(DEPLOYMENT_OFT, DEPLOYMENT_RECEIVE_LIB_302, peerEid, 2), expectedUln);

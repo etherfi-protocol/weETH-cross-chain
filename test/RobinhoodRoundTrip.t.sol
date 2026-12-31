@@ -11,6 +11,7 @@ import "../contracts/EtherfiOFTUpgradeable.sol";
 import "../contracts/EtherfiOFTAdapterUpgradeable.sol";
 import "../contracts/PairwiseRateLimiter.sol";
 import "../utils/LayerZeroHelpers.sol";
+import {DeliveryGas} from "../utils/DeliveryGas.sol";
 
 import "forge-std/Test.sol";
 
@@ -50,8 +51,6 @@ contract RobinhoodRoundTrip is Test {
     // Canonical Robinhood-pathway rate limit (registry: peerLimits/peerWindows).
     uint256 constant RL_LIMIT  = 1000 ether;
     uint256 constant RL_WINDOW = 14400;
-
-    bytes constant ENFORCED_OPT = hex"00030100110100000000000000000000000000029810"; // 170k lzReceive
 
     struct ChainCfg {
         string  name;
@@ -288,8 +287,8 @@ contract RobinhoodRoundTrip is Test {
         rl[0] = PairwiseRateLimiter.RateLimitConfig({ peerEid: RH_EID, limit: RL_LIMIT, window: RL_WINDOW });
 
         EnforcedOptionParam[] memory eo = new EnforcedOptionParam[](2);
-        eo[0] = EnforcedOptionParam({ eid: RH_EID, msgType: 1, options: ENFORCED_OPT });
-        eo[1] = EnforcedOptionParam({ eid: RH_EID, msgType: 2, options: ENFORCED_OPT });
+        eo[0] = EnforcedOptionParam({ eid: RH_EID, msgType: 1, options: DeliveryGas.options(RH_EID) });
+        eo[1] = EnforcedOptionParam({ eid: RH_EID, msgType: 2, options: DeliveryGas.options(RH_EID) });
 
         SetConfigParam[] memory params = new SetConfigParam[](1);
         params[0] = SetConfigParam({ eid: RH_EID, configType: 2, config: uln });
