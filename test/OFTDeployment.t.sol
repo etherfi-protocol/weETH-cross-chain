@@ -26,6 +26,9 @@ contract OFTDeploymentTest is Test, L2Constants {
     /// Requires the chain's `peerEids`/`peerOfts`/`peerLimits`/`peerWindows` allow-list in
     /// registry/chains.json — that is the per-pathway policy this asserts. Chains that predate the
     /// allow-list are skipped rather than checked against a guessed expectation.
+    ///
+    /// The enforced options come from registry/policy.json, so this fails on a chain until its OFT controls batch has
+    /// raised the live gas to the policy value.
     function testDeployedOFT() public {
         if (bytes(DEPLOYMENT_RPC_URL).length == 0) {
             emit log_named_string("SKIP: no RPC for TARGET_CHAIN (set RPC_URL/RPC_ENV in the registry)", DEPLOYMENT_RPC_URL);
