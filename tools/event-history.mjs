@@ -37,6 +37,22 @@ export function currentPeers(logs) {
   return peers;
 }
 
+/**
+ * Peers to expect on `chain`: its own peerEids and peerOfts, or every other registry OFT when it lists none.
+ * @returns {Map<number, string>} eid -> OFT address
+ */
+export function expectedPeers(chain, registry) {
+  if (chain.peerEids?.length) return new Map(chain.peerEids.map((eid, i) => [Number(eid), chain.peerOfts[i]]));
+  const others = Object.values(registry).filter((other) => other.L2_EID && other.L2_EID !== chain.L2_EID);
+  return new Map(others.map((other) => [Number(other.L2_EID), other.OFT]));
+}
+
+/** @returns {number[]} EIDs of live peers that are missing from `expected` or differ from it */
+export function unexpectedPeers(peers, expected) {
+  const toPeer = (address) => "0x" + address.replace(/^0x/, "").toLowerCase().padStart(64, "0");
+  return [...peers].filter(([eid, peer]) => !expected.has(eid) || toPeer(expected.get(eid)) !== peer).map(([eid]) => eid);
+}
+
 /** First block at which `hasCodeAt(block)` is true, given that it is true at `latest`. */
 export function firstBlockWithCode(hasCodeAt, latest) {
   let [without, withCode] = [-1, latest];

@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert";
-import {TOPICS, currentRoleHolders, currentPeers, firstBlockWithCode, scanLogs} from "./event-history.mjs";
+import {TOPICS, currentRoleHolders, currentPeers, expectedPeers, firstBlockWithCode, scanLogs, unexpectedPeers} from "./event-history.mjs";
 
 const ROLE = "0x" + "11".repeat(32);
 const A = "0x" + "aa".repeat(20);
@@ -38,6 +38,20 @@ test("no logs means no holders", () => {
 test("peers keep the last value and drop a zeroed one", () => {
   const peers = currentPeers([peerLog(30101, A, at(1)), peerLog(30184, A, at(1, 1)), peerLog(30101, B, at(2)), peerLog(30184, "0x0", at(3))]);
   assert.deepEqual([...peers], [[30101, "0x" + word(B)]]);
+});
+
+test("a chain without its own peer list expects every other registry OFT", () => {
+  const registry = {one: {L2_EID: 1, OFT: A}, two: {L2_EID: "2", OFT: B}, three: {L2_EID: 3, OFT: A}};
+  const expected = expectedPeers(registry.one, registry);
+  assert.deepEqual([...expected], [[2, B], [3, A]]);
+  const peers = new Map([[2, "0x" + word(B)], [3, "0x" + word(B)], [4, "0x" + word(A)]]);
+  assert.deepEqual(unexpectedPeers(peers, expected), [3, 4]);
+});
+
+test("a chain with its own peer list expects only those peers", () => {
+  const registry = {one: {L2_EID: 1, OFT: A, peerEids: [2], peerOfts: [B]}, two: {L2_EID: 2, OFT: B}, three: {L2_EID: 3, OFT: A}};
+  const peers = new Map([[2, "0x" + word(B)], [3, "0x" + word(A)]]);
+  assert.deepEqual(unexpectedPeers(peers, expectedPeers(registry.one, registry)), [3]);
 });
 
 test("firstBlockWithCode finds the deploy block, including block 0", () => {

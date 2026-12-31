@@ -28,6 +28,7 @@ import {readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync} from "n
 import {dirname, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {execFileSync} from "node:child_process";
+import {deliveryGas, enforcedOptions} from "./delivery-gas.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const GH_REPO = process.env.CP3_GH_REPO || "etherfi-protocol/3CP-secure";
@@ -44,8 +45,6 @@ const toBytes32 = (addr) => "0x" + "0".repeat(24) + addr.replace(/^0x/, "").toLo
 const cast = (args) => execFileSync("cast", args, {encoding: "utf8", stdio: ["ignore", "pipe", "ignore"]}).trim();
 const calldata = (sig, ...args) => cast(["calldata", sig, ...args]);
 const abiEncode = (sig, ...args) => cast(["abi-encode", sig, ...args]);
-// 170k lzReceive enforced option (type-3 options), msgType 1 & 2
-const ENFORCED_OPTS = "0x00030100110100000000000000000000000000029810";
 const ULN_CONFIRMATIONS = "45";
 const callView = (to, sig, rpc, ...args) => {
   try {
@@ -240,7 +239,7 @@ function wrapTimelock(c, inner, label, args) {
   ];
 }
 
-function peerInnerCalls(nc, peer, rpc) {
+function peerInnerCalls(nc, peer, rpc, gas) {
   const peerOft = peer.OFT.toLowerCase();
   const endpoint = peer.L2_ENDPOINT.toLowerCase();
   const eid = String(nc.L2_EID);
@@ -260,9 +259,9 @@ function peerInnerCalls(nc, peer, rpc) {
   calls.push({to: peerOft, value: "0", data: calldata("setInboundRateLimits((uint32,uint256,uint256)[])", cfg), desc: `setInboundRateLimits(${eid}, ${limit}, ${window})`});
   calls.push({to: peerOft, value: "0", data: calldata("setOutboundRateLimits((uint32,uint256,uint256)[])", cfg), desc: `setOutboundRateLimits(${eid}, ${limit}, ${window})`});
 
-  // enforced options (owner) — 170k lzReceive, msgType 1 & 2
-  const eo = `[(${eid},1,${ENFORCED_OPTS}),(${eid},2,${ENFORCED_OPTS})]`;
-  calls.push({to: peerOft, value: "0", data: calldata("setEnforcedOptions((uint32,uint16,bytes)[])", eo), desc: `setEnforcedOptions(${eid}, msgType 1&2, 170k)`});
+  // enforced options (owner) for msgType 1 & 2, with the policy's gas for the new chain
+  const eo = `[(${eid},1,${enforcedOptions(gas)}),(${eid},2,${enforcedOptions(gas)})]`;
+  calls.push({to: peerOft, value: "0", data: calldata("setEnforcedOptions((uint32,uint16,bytes)[])", eo), desc: `setEnforcedOptions(${eid}, msgType 1&2, ${gas} gas)`});
 
   // Pin the message libraries for this pathway (delegate). Without this the new EID stays on
   // LayerZero's DEFAULT 302 lib, so if LZ ever rotates its default the pathway silently follows
@@ -296,8 +295,8 @@ function peerInnerCalls(nc, peer, rpc) {
   return calls;
 }
 
-function buildPeer(nc, peer, policy, args) {
-  const inner = peerInnerCalls(nc, peer, args.rpc);
+function buildPeer(nc, peer, reg, policy, args) {
+  const inner = peerInnerCalls(nc, peer, args.rpc, deliveryGas(reg, policy, nc.L2_EID));
   const owner = args.rpc ? callView(peer.OFT, "owner()(address)", args.rpc) : null;
   const timelockOwned = owner && owner.toLowerCase() === peer.TIMELOCK.toLowerCase();
 
@@ -506,7 +505,7 @@ async function main() {
       process.exit(1);
     }
     peerC = requireChain(reg, args.peer);
-    proposals = buildPeer(c, peerC, policy, args);
+    proposals = buildPeer(c, peerC, reg, policy, args);
   } else {
     console.error(`error: unknown --type "${type}" (handoff | safe-migration | peer | lib-pin)`);
     process.exit(1);
