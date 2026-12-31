@@ -38,7 +38,8 @@ interface ITimelock {
  *   every inbound transfer, and the ProxyAdmin owner (10-day timelock) is not the adapter owner (48 h timelock).
  *
  * Needs the implementation from DeployImpl.s.sol:
- *   TARGET_CHAIN=base OFT_CONTROLS_IMPL=0x... forge script scripts/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>
+ *   TARGET_CHAIN=base OFT_CONTROLS_IMPL=0x... forge script scripts/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc> \
+ *     --disable-block-gas-limit
  *
  * The lane check reads every other chain from WEETH_RPC_<chain>, or from the registry RPC. A chain without a working
  * RPC stops the build unless OFT_CONTROLS_UNCHECKED_LANES names it (comma separated).
@@ -396,10 +397,10 @@ contract UpgradeBatch is UpgradeChecks {
     function _simulate(Batch[] memory batches) internal {
         uint256 id = vm.snapshotState();
         for (uint256 i = 0; i < batches.length; i++) {
-            vm.prank(batches[i].proposer);
+            _prankFunded(batches[i].proposer);
             _call(batches[i].timelock, batches[i].schedule, string.concat("schedule ", batches[i].name));
             vm.warp(vm.getBlockTimestamp() + batches[i].delay);
-            vm.prank(batches[i].executor);
+            _prankFunded(batches[i].executor);
             _call(batches[i].timelock, batches[i].execute, string.concat("execute ", batches[i].name));
         }
         console.log("---- state after the simulated batches");

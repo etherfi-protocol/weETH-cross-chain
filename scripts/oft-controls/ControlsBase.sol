@@ -48,6 +48,8 @@ abstract contract ControlsBase is Script, GnosisHelpers {
     Target internal target;
     string internal policy;
     string internal registry;
+    /// @dev Init code hash to the code hash of its local build
+    mapping(bytes32 => bytes32) private localCodehash;
 
     // ---------------------------------------------------------------------------------------------
     // inputs
@@ -139,15 +141,19 @@ abstract contract ControlsBase is Script, GnosisHelpers {
     }
 
     /// @dev Code hash of the implementation built from this checkout for this chain. The build is deployed in the
-    /// script's own EVM, never broadcast, so constructor values are part of the comparison.
-    function _expectedCodehash() internal returns (bytes32) {
+    /// script's own EVM, never broadcast, so constructor values are part of the comparison. It uses CREATE2 because
+    /// a plain CREATE from a script reverts on Base and OP, for the reason in GnosisHelpers._prankFunded.
+    function _expectedCodehash() internal returns (bytes32 expected) {
         bytes memory initCode = _implInitCode();
+        bytes32 key = keccak256(initCode);
+        if (localCodehash[key] != bytes32(0)) return localCodehash[key];
         address local;
         assembly {
-            local := create(0, add(initCode, 32), mload(initCode))
+            local := create2(0, add(initCode, 32), mload(initCode), 0)
         }
-        require(local != address(0), "local build of the implementation failed");
-        return local.codehash;
+        require(local != address(0), "local build of the implementation failed: add --disable-block-gas-limit");
+        expected = local.codehash;
+        localCodehash[key] = expected;
     }
 
     function _slotAddress(bytes32 slot) internal view returns (address) {

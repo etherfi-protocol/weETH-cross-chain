@@ -32,6 +32,8 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
     bytes32 private constant ADMIN_SLOT = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
     bytes32 private constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
+    uint256 private localBuilds;
+
     ICreate3Deployer private CREATE3 = ICreate3Deployer(L2_CREATE3_DEPLOYER);
 
     function getTargetChain() internal view returns (ConfigPerL2 storage) {
@@ -208,8 +210,10 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
     function _requireExpectedSyncPool(ConfigPerL2 storage config) internal {
         address pool = config.L2_SYNC_POOL;
         address implementation = address(uint160(uint256(vm.load(pool, IMPLEMENTATION_SLOT))));
+        // CREATE2, because a plain CREATE from a script reverts on Base and OP (see GnosisHelpers._prankFunded)
+        address local = address(new L2OPStackSyncPoolETHUpgradeable{salt: bytes32(++localBuilds)}(config.L2_ENDPOINT));
         require(
-            implementation.codehash == address(new L2OPStackSyncPoolETHUpgradeable(config.L2_ENDPOINT)).codehash,
+            implementation.codehash == local.codehash,
             "existing sync pool code differs from the local build"
         );
         address proxyAdmin = address(uint160(uint256(vm.load(pool, ADMIN_SLOT))));

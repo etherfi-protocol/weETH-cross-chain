@@ -9,7 +9,7 @@ import {UpgradeChecks} from "./UpgradeChecks.sol";
  * code, owners, delegate, every role holder, allowlist mode, escrow, aggregate cap, pauses, peers and enforced gas.
  * Prints OK or FAIL per check and reverts when any check fails.
  *
- *   TARGET_CHAIN=base forge script scripts/oft-controls/CheckUpgrade.s.sol --rpc-url <rpc>
+ *   TARGET_CHAIN=base forge script scripts/oft-controls/CheckUpgrade.s.sol --rpc-url <rpc> --disable-block-gas-limit
  *
  * On Ethereum, run it after the roles batch, which is the last one.
  */

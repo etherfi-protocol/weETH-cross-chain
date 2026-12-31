@@ -20,10 +20,17 @@ contract GnosisHelpers is Test {
             uint256 value = vm.parseJsonUint(json, string.concat(string.concat(".transactions[", Strings.toString(i)), "].value"));
             bytes memory data = vm.parseJsonBytes(json, string.concat(string.concat(".transactions[", Strings.toString(i)), "].data"));
 
-            vm.prank(sender);
+            _prankFunded(sender);
             (bool success,) = address(to).call{value: value}(data);
             require(success, "Transaction failed");
         }
+    }
+
+    /// @dev Pranks the next call. A forge 1.8.3 script charges the gas of each call to its caller on Base and OP and
+    /// reverts when the caller cannot pay, so a simulated caller needs a balance. A Safe usually holds none.
+    function _prankFunded(address from) internal {
+        if (from.balance < 1 ether) vm.deal(from, 1 ether);
+        vm.prank(from);
     }
 
     // Get the gnosis transaction header

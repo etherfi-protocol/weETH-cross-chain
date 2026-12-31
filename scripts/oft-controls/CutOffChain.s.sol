@@ -118,7 +118,7 @@ contract CutOffChain is ControlsBase {
         console.log("NOTE: native minting is on here, minter %s. A lane pause does not stop it.", minters[0]);
         uint256 id = vm.snapshotState();
         if (!_bridgePaused()) _simulate(pauser, abi.encodeWithSignature("pauseBridge()"));
-        vm.prank(minters[0]);
+        _prankFunded(minters[0]);
         (bool minted, ) = target.oft.call(abi.encodeWithSignature("mint(address,uint256)", minters[0], 1));
         vm.revertToState(id);
         if (minted) {
@@ -199,7 +199,7 @@ contract CutOffChain is ControlsBase {
     // ---------------------------------------------------------------------------------------------
 
     function _simulate(address from, bytes memory data) private {
-        vm.prank(from);
+        _prankFunded(from);
         (bool ok, bytes memory ret) = target.oft.call(data);
         require(ok, string.concat("simulation from ", vm.toString(from), " reverted: ", vm.toString(ret)));
     }
