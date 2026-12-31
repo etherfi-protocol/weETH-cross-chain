@@ -53,13 +53,16 @@ library LayerZeroHelpers {
     }
 
     // Encodes a UlnConfig for a 4-of-4 DVN policy (confirmations=45).
-    // DVNs must already be sorted ascending — LZ reverts if not.
+    // Sorts a copy ascending first: the ULN reverts on an unsorted list, and the constants hold some lists unsorted.
     function _getExpectedUln4(address[4] memory dvns) internal pure returns (bytes memory) {
         address[] memory requiredDVNs = new address[](4);
-        requiredDVNs[0] = dvns[0];
-        requiredDVNs[1] = dvns[1];
-        requiredDVNs[2] = dvns[2];
-        requiredDVNs[3] = dvns[3];
+        for (uint256 i = 0; i < 4; i++) {
+            uint256 j = i;
+            for (; j > 0 && requiredDVNs[j - 1] > dvns[i]; j--) {
+                requiredDVNs[j] = requiredDVNs[j - 1];
+            }
+            requiredDVNs[j] = dvns[i];
+        }
 
         UlnConfig memory ulnConfig = UlnConfig({
             confirmations: 45,
