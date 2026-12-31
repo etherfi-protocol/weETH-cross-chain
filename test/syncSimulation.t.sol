@@ -3,7 +3,7 @@ pragma solidity ^0.8.13;
 
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "forge-std/Test.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 import "../utils/L2Constants.sol";
 
 interface ILineaBridge {
@@ -24,7 +24,9 @@ interface ILineaBridge {
     ) external;
 }
 
-contract simulationLineaClaim is Test, L2Constants {
+/// @dev Claims a real Linea bridge message on the block before it was claimed in July 2024: the bridged ETH must reach the
+/// Liquifier and replace dummy tokens one for one. Needs WEETH_RPC_ethereum with archive state.
+contract simulationLineaClaim is ChainFork, L2Constants {
 
     address public lineaBridge = 0xd19d4B5d358258f05D7B411E21A1460D11B0876F;
 
@@ -46,8 +48,10 @@ contract simulationLineaClaim is Test, L2Constants {
     bytes32 public merkleRoot = 0x4730e9b00dfaf7c89492b61230b26eaff31e8ef6ab23db443ce220d6500f3ebe;
     bytes public data = hex"3a69197e000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000075e7bc2482e66ce1739e681c6e2c74e2280bd5a3f1c55ab738a9b9346c6bbebbcc9c000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0000000000000000000000000000000000000000000000b8a66166761fefb5910000000000000000000000000000000000000000000000b0fdc1ebe8c6faa00d";
 
+    /// @dev The Linea bridge uses Cancun opcodes, and foundry.toml builds for Shanghai.
+    /// forge-config: default.evm_version = "cancun"
     function test_LineaClaim() public {
-        vm.createSelectFork("https://mainnet.gateway.tenderly.co");
+        _forkAt("ethereum", 20416744);
         ILineaBridge linea = ILineaBridge(lineaBridge);
         IERC20 lineaDummyToken = IERC20(LINEA.L1_DUMMY_TOKEN);
 
@@ -72,25 +76,20 @@ contract simulationLineaClaim is Test, L2Constants {
         });
 
 
+        uint256 dummiesBefore = lineaDummyToken.balanceOf(L1_VAMP);
+        uint256 supplyBefore = lineaDummyToken.totalSupply();
+        uint256 ethBefore = L1_VAMP.balance;
+        // the sync pool swaps all its ETH, up to the dummy tokens the Liquifier holds
+        uint256 poolEth = L1_SYNC_POOL.balance + value;
+        uint256 swapped = poolEth < dummiesBefore ? poolEth : dummiesBefore;
+        assertGe(swapped, value, "nothing to swap the bridged ETH for");
+
         vm.prank(0xC83bb94779c5577AF1D48dF8e2A113dFf0cB127c);
-
-        uint256 vampireDummyTokenBalanceBefore = lineaDummyToken.balanceOf(L1_VAMP);
-        uint256 syncPoolEthBalanceBefore = address(L1_SYNC_POOL).balance;
-        uint256 vampireEthBalanceBefore = address(L1_VAMP).balance;
-
-        console.log("Vampire Linea Dummy Token Balance Before:", vampireDummyTokenBalanceBefore / 1 ether);
-        console.log("Sync Pool ETH Balance Before:", syncPoolEthBalanceBefore / 1 ether);
-        console.log("Vampire ETH Balance Before:", vampireEthBalanceBefore / 1 ether);
-
         linea.claimMessageWithProof(params);
 
-        uint256 vampireDummyTokenBalanceAfter = lineaDummyToken.balanceOf(L1_VAMP);
-        uint256 syncPoolEthBalanceAfter = address(L1_SYNC_POOL).balance;
-        uint256 vampireEthBalanceAfter = address(L1_VAMP).balance;
-
-        console.log("Vampire Linea Dummy Token Balance After:", vampireDummyTokenBalanceAfter / 1 ether);
-        console.log("Sync Pool ETH Balance After:", syncPoolEthBalanceAfter / 1 ether);
-        console.log("Vampire ETH Balance After:", vampireEthBalanceAfter / 1 ether);
-
+        assertEq(L1_VAMP.balance, ethBefore + swapped, "bridged ETH did not reach the Liquifier");
+        assertEq(L1_SYNC_POOL.balance, poolEth - swapped, "ETH left in the sync pool");
+        assertEq(lineaDummyToken.balanceOf(L1_VAMP), dummiesBefore - swapped, "dummy tokens stayed in the Liquifier");
+        assertEq(lineaDummyToken.totalSupply(), supplyBefore - swapped, "dummy tokens were not burned");
     }
 }
