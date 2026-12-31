@@ -32,7 +32,8 @@ and recommended **deployer** Ledger `0x8D5AAc5d3d5cda4c404fA7ee31B0822B648Bb150`
 node tools/resolve-chain.mjs <chainKey> --rpc "$NEW_CHAIN_RPC_URL"
 ```
 
-Resolves the endpoint, send/receive 302 libraries, and the 4 policy DVNs
+Resolves the endpoint, send/receive 302 libraries, LayerZero's BlockedMessageLib
+(`BLOCKED_LIB`, an OFT implementation constructor argument), and the 4 policy DVNs
 (LayerZero Labs, Nethermind, Horizen, **P2P** — sorted ascending) from LayerZero
 metadata and writes them into `registry/chains.json`. Then hand-add the peer
 allow-list fields (`peerEids`, `peerOfts`, `peerLimits`, `peerWindows`) and set
@@ -78,6 +79,7 @@ Simulates the full lifecycle against a fork of the new chain: CREATE3 deploy of
 impl/proxy/timelock (with the `require(deployed == canonical)` and CreateX
 `extcodesize` asserts), `setPeer`, `setConfig` (4-of-4 DVNs @ 45 confirmations
 on both send and receive libs), enforced options, and per-pathway rate limits.
+The enforced gas depends on the destination: `lzReceiveGas` in `registry/policy.json`.
 
 > `test/OFTDeployment.t.sol` reads the **live** config of already-deployed mesh
 > chains — it cannot validate a not-yet-deployed chain. Use the `01` simulation
@@ -88,7 +90,12 @@ address is deployer-independent: `0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed`).
 
 ### 4. Broadcast the deploy + config (Ledger)
 
+Deploy the controller Safe first. `01_OFTConfigure` refuses to broadcast without it, because the timelock it
+deploys gives that Safe the proposer and executor roles.
+
 ```bash
+forge script scripts/oft-deployment/DeployControllerSafe.s.sol:DeployControllerSafe \
+  --rpc-url "$NEW_CHAIN_RPC_URL" --ledger --broadcast
 TARGET_CHAIN=<chainKey> forge script scripts/oft-deployment/01_OFTConfigure.s.sol:DeployOFTScript \
   --rpc-url "$NEW_CHAIN_RPC_URL" --ledger --broadcast --verify
 ```
@@ -123,10 +130,16 @@ that Safe — bump the nonce if so.
 TARGET_CHAIN=<chainKey> forge script scripts/oft-deployment/04_OFTVerification.s.sol:verifyOFT
 ```
 
-Asserts implementation/proxy bytecode, roles (owner & proxy-admin owner ==
-timelock, pauser EOA, unpauser/delegate == Safe, timelock roles), and — when a
-peer allow-list is present — the 4-of-4 DVN ULN config @ 45 confirmations,
-enforced options, and per-pathway inbound/outbound rate limits.
+Run it before executing the step 5 proposals. It reverts on any mismatch in:
+
+- bytecode of the OFT, proxy (including its immutable admin), ProxyAdmin and timelock
+- roles: owner, proxy-admin owner and delegate are the timelock, pauser is the EOA, unpauser is the Safe, no minter
+- supply, which must be zero (set `ALREADY_LIVE=true` on a chain that already bridges)
+- timelock delay (3 days) and roles, and the controller Safe's owners, threshold, modules, guard and handler
+- with a peer allow-list: peers, pinned libraries, 4-of-4 DVNs @ 45 confirmations, enforced options (gas per destination), rate limits
+
+Then run `node tools/verify-deployment.mjs --chain <chainKey>`. It also rebuilds the timelock's role holders and
+the OFT's peers from events, and exits 1 on any failed check.
 
 ### 7. Hand owner + delegate to the timelock, then stage the 3CP proposal
 
@@ -158,10 +171,10 @@ migrate it to the mesh standard **4-of-7**:
 node tools/make-3cp-folder.mjs --type safe-migration --chain <chainKey> --out /path/to/3CP-secure
 ```
 
-This emits the Safe self-call bundle (`addOwnerWithThreshold` for each added
-owner, the last call setting threshold 4), signed by the original 2-of-5
-owners. The owner sets and thresholds come from `registry/policy.json`
-(`controllerSafe`).
+This emits the Safe self-call bundle (`swapOwner` for the initial owner that
+`finalOwners` replaces, then `addOwnerWithThreshold` for each added owner, the
+last call setting threshold 4), signed by the original 2-of-5 owners. The owner
+sets and thresholds come from `registry/policy.json` (`controllerSafe`).
 
 ## Contract verification (explorer source)
 
@@ -181,7 +194,8 @@ by **bare contract name**, not the `@openzeppelin/...` path (forge errors
 EXPLORER=https://8crv4vmq6tiu1yqr.blockscout.com/api/
 V="--verifier blockscout --verifier-url $EXPLORER --chain 4663 --compiler-version 0.8.22"
 
-# 1. OFT implementation — constructor(address endpoint)
+# 1. OFT implementation deployed before the OFT controls: constructor(address endpoint).
+#    A chain deployed from this version takes constructor(address endpoint, address blockedLib), both in the registry.
 forge verify-contract 0x08DB0DB9b5F2dcbBFDc26FF411FB2026e81DA748 \
   contracts/EtherfiOFTUpgradeable.sol:EtherfiOFTUpgradeable $V \
   --constructor-args "$(cast abi-encode 'constructor(address)' 0x6F475642a6e85809B1c36Fa62763669b1b48DD5B)"

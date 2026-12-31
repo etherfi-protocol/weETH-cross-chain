@@ -13,13 +13,13 @@ import "@layerzerolabs/lz-evm-messagelib-v2/contracts/uln/UlnBase.sol";
 import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLibManager.sol";
 import "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/interfaces/IOAppOptionsType3.sol";
-import { OptionsBuilder } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/libs/OptionsBuilder.sol";
 
 import "../../contracts/PairwiseRateLimiter.sol";
 import "../../contracts/EtherfiOFTUpgradeable.sol";
 import "../../contracts/EtherFiTimelock.sol";
 import "../../interfaces/ICreate3Deployer.sol";
 import "../../utils/LayerZeroHelpers.sol";
+import {DeliveryGas} from "../../utils/DeliveryGas.sol";
 
 /**
  * @title DryRunRobinhood
@@ -55,7 +55,6 @@ interface IEndpointV2Delegates {
 }
 
 contract DryRunRobinhood is Script {
-    using OptionsBuilder for bytes;
 
     // -------------------------------------------------------------------------
     // Robinhood chain constants
@@ -64,6 +63,8 @@ contract DryRunRobinhood is Script {
     ICreate3Deployer private constant CREATE3 =
         ICreate3Deployer(0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed);
 
+    address private constant ROBINHOOD_BLOCKED_LIB =
+        0xC1cE56B2099cA68720592583C7984CAb4B6d7E7a;
     address private constant ROBINHOOD_ENDPOINT =
         0x6F475642a6e85809B1c36Fa62763669b1b48DD5B;
 
@@ -308,7 +309,7 @@ contract DryRunRobinhood is Script {
         // 1a. OFT Implementation
         bytes memory implCode = abi.encodePacked(
             type(EtherfiOFTUpgradeable).creationCode,
-            abi.encode(ROBINHOOD_ENDPOINT)
+            abi.encode(ROBINHOOD_ENDPOINT, ROBINHOOD_BLOCKED_LIB)
         );
         address impl = CREATE3.deployCreate3(keccak256("EtherfiOFTUpgradeable-impl"), implCode);
         console.log("impl deployed:", impl);
@@ -424,11 +425,11 @@ contract DryRunRobinhood is Script {
     }
 
     // -------------------------------------------------------------------------
-    // Stage 5 — Enforced options (msgType 1 & 2, 170k gas, 3 EIDs)
+    // Stage 5: Enforced options (msgType 1 & 2, policy gas, 3 EIDs)
     // -------------------------------------------------------------------------
 
     function _step5_enforcedOptions() internal {
-        console.log("--- Stage 5: enforced options (msgType 1+2, 170k gas) ---");
+        console.log("--- Stage 5: enforced options (msgType 1+2, policy gas) ---");
 
         uint32[3] memory eids = [EID_ETHEREUM, EID_BASE, EID_OP];
 
@@ -436,12 +437,12 @@ contract DryRunRobinhood is Script {
             enforcedOptions.push(EnforcedOptionParam({
                 eid: eids[i],
                 msgType: 1,
-                options: OptionsBuilder.newOptions().addExecutorLzReceiveOption(170_000, 0)
+                options: DeliveryGas.options(eids[i])
             }));
             enforcedOptions.push(EnforcedOptionParam({
                 eid: eids[i],
                 msgType: 2,
-                options: OptionsBuilder.newOptions().addExecutorLzReceiveOption(170_000, 0)
+                options: DeliveryGas.options(eids[i])
             }));
         }
 
@@ -657,17 +658,17 @@ contract DryRunRobinhood is Script {
     }
 
     function _verifyOptions(uint32 eid, string memory chainName) internal view {
-        bytes memory expected = hex"00030100110100000000000000000000000000029810";
+        bytes memory expected = DeliveryGas.options(eid);
         require(
             keccak256(oft.enforcedOptions(eid, 1)) == keccak256(expected),
             string(abi.encodePacked("B4 FAIL: enforcedOptions(1) mismatch for ", chainName))
         );
-        console.log("  B4 PASS: enforcedOptions(msgType=1) 170k gas for", chainName);
+        console.log("  B4 PASS: enforcedOptions(msgType=1) policy gas for", chainName);
         require(
             keccak256(oft.enforcedOptions(eid, 2)) == keccak256(expected),
             string(abi.encodePacked("B5 FAIL: enforcedOptions(2) mismatch for ", chainName))
         );
-        console.log("  B5 PASS: enforcedOptions(msgType=2) 170k gas for", chainName);
+        console.log("  B5 PASS: enforcedOptions(msgType=2) policy gas for", chainName);
     }
 
     function _verifyUln(uint32 eid, bytes memory expectedUln, string memory chainName) internal view {

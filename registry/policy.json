@@ -27,7 +27,24 @@
   "requiredDVNCount": 4,
   "optionalDVNCount": 0,
   "optionalDVNThreshold": 0,
+  "optionalSendDvns": {
+    "base": {
+      "dvns": [
+        "0x1186113D724BB345B7B2F6F315d0A87a007D6D61"
+      ],
+      "optionalDVNCount": 1,
+      "optionalDVNThreshold": 1,
+      "eids": [30101, 30102, 30106, 30111, 30183, 30320, 30339, 30383, 30390, 30416, 30417]
+    }
+  },
+  "_optionalSendDvnsNote": "ether.fi DVN, optional, on Base sends. Keyed by source chain; eids are the destinations. Every other send config and every receive config has no optional DVN.",
   "confirmations": 45,
+  "lzReceiveGas": {
+    "default": 170000,
+    "ethereum": 250000,
+    "monad": 275000
+  },
+  "_lzReceiveGasNote": "Gas the source chain enforces for delivery on each destination, msgType 1 and 2. test/DeliveryGasFork.t.sol measures what a delivery needs and fails above 80% of these values.",
   "rateLimit": {
     "limitWei": "5000000000000000000000",
     "windowSeconds": 14400
@@ -35,6 +52,7 @@
   "canonical": {
     "oft": "0xA3D68b74bF0528fdD07263c60d6488749044914b",
     "oftImpl": "0x08DB0DB9b5F2dcbBFDc26FF411FB2026e81DA748",
+    "_oftImplNote": "Address of the first implementation on a new chain. An upgrade deploys to an address that depends on the code, recorded as OFT_IMPL in chains.json.",
     "proxyAdmin": "0x373ea3AEC25eB652ACa38504254eCD5459da6d19",
     "timelock": "0x851Dd540f4D2Ec78120De0a0cc87B21EdE5Df5C6",
     "controllerSafe": "0x7a00657a45420044bc526B90Ad667aFfaee0A868",
@@ -60,8 +78,15 @@
       "0x5c8c76F2e990F194462dC5f8a8c76Ba16966Ed42",
       "0x4507cfB4B077d5DBdDd520c701E30173d5b59Fad",
       "0x0e706A98F414F49A412107641c0820b0153Ff5Dc",
-      "0xD31074937B28f65db4eeB243916883E335261650",
+      "0x84997ff27EF5D5E0A40A52AA06dDB7fcb35266FF",
       "0x566E58ac0F2c4BCaF6De63760C56cC3f825C48f5"
+    ]
+  },
+  "timelock": {
+    "minDelaySeconds": 259200,
+    "l1MinDelaySeconds": 172800,
+    "guardianCancellers": [
+      "0x055a8B2B65d0aB4E0C17a0168d032464B7E97bdF"
     ]
   },
   "chainKeyAliases": {

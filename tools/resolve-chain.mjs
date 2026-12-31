@@ -47,7 +47,7 @@ export function resolveDvns(chain, providers, retiredProviders = []) {
  *
  * @param {object} chain - The chain entry from LZ metadata
  * @param {object} policy - Parsed registry/policy.json
- * @returns {object} Entry shaped as { NAME, CHAIN_ID, L2_EID, L2_ENDPOINT, SEND_302, RECEIVE_302, EXECUTOR, LZ_DVN, LIMIT, WINDOW }
+ * @returns {object} Entry shaped as { NAME, CHAIN_ID, L2_EID, L2_ENDPOINT, SEND_302, RECEIVE_302, BLOCKED_LIB, EXECUTOR, LZ_DVN, LIMIT, WINDOW }
  */
 export function buildEntry(chain, policy) {
   const dep = (chain.deployments || []).find(
@@ -61,6 +61,7 @@ export function buildEntry(chain, policy) {
     L2_ENDPOINT: dep.endpointV2.address,
     SEND_302: dep.sendUln302.address,
     RECEIVE_302: dep.receiveUln302.address,
+    BLOCKED_LIB: dep.blockedMessageLib.address,
     EXECUTOR: dep.executor.address,
     LZ_DVN: resolveDvns(chain, policy.dvnProviders, policy.retiredDvnProviders),
     LIMIT: policy.rateLimit.limitWei,

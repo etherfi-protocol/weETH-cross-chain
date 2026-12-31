@@ -14,11 +14,10 @@ import "../../contracts/PairwiseRateLimiter.sol";
 import "../../contracts/EtherfiOFTUpgradeable.sol";
 import "../../utils/L2Constants.sol";
 import "../../utils/LayerZeroHelpers.sol";
+import {DeliveryGas} from "../../utils/DeliveryGas.sol";
 
 // forge script scripts/oft-deployment/02_UpdateOFTPeersTransactions.s.sol:UpdateOFTPeersTransactions
 contract UpdateOFTPeersTransactions is Script, L2Constants {
-    using OptionsBuilder for bytes;
-
     string setPeerDataString;
     string setInboundRateLimitDataString;
     string setOutboundRateLimitDataString;
@@ -43,12 +42,12 @@ contract UpdateOFTPeersTransactions is Script, L2Constants {
         enforcedOptions[0] = EnforcedOptionParam({
             eid: DEPLOYMENT_EID,
             msgType: 1,
-            options: OptionsBuilder.newOptions().addExecutorLzReceiveOption(170_000, 0)
+            options: DeliveryGas.options(DEPLOYMENT_EID)
         });
         enforcedOptions[1] = EnforcedOptionParam({
             eid: DEPLOYMENT_EID,
             msgType: 2,
-            options: OptionsBuilder.newOptions().addExecutorLzReceiveOption(170_000, 0)
+            options: DeliveryGas.options(DEPLOYMENT_EID)
         });
         bytes memory setEnforcedOptionsData = abi.encodeWithSignature("setEnforcedOptions((uint32,uint16,bytes)[])", enforcedOptions);
         setEnforcedOptionsString = iToHex(setEnforcedOptionsData);

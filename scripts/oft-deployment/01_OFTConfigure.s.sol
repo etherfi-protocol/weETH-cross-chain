@@ -9,14 +9,15 @@ import "@layerzerolabs/lz-evm-messagelib-v2/contracts/uln/UlnBase.sol";
 import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLibManager.sol";
 import "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/interfaces/IOAppOptionsType3.sol";
-import { OptionsBuilder } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/libs/OptionsBuilder.sol";
 import "../../contracts/PairwiseRateLimiter.sol";
 
 import "../../contracts/EtherfiOFTUpgradeable.sol";
 import "../../contracts/EtherFiTimelock.sol";
 import "../../utils/L2Constants.sol";
 import "../../utils/LayerZeroHelpers.sol";
+import {DeliveryGas} from "../../utils/DeliveryGas.sol";
 import "../../interfaces/ICreate3Deployer.sol";
+import {ControllerSafeCheck} from "./ControllerSafeCheck.sol";
 
 struct OFTDeployment {
     address adminAddress;
@@ -26,9 +27,7 @@ struct OFTDeployment {
 }
 
 // forge script scripts/oft-deployment/01_OFTConfigure.s.sol:DeployOFTScript --via-ir  --ledger --sender 0x8D5AAc5d3d5cda4c404fA7ee31B0822B648Bb150 --rpc-url "deployment rpc"  --verify --etherscan-api-key "etherscan key"
-contract DeployOFTScript is Script, L2Constants {
-    using OptionsBuilder for bytes;
-
+contract DeployOFTScript is Script, L2Constants, ControllerSafeCheck {
     ICreate3Deployer private CREATE3 = ICreate3Deployer(L2_CREATE3_DEPLOYER);
 
     address scriptDeployer;
@@ -38,23 +37,39 @@ contract DeployOFTScript is Script, L2Constants {
 
     function run() public {
         scriptDeployer = DEPLOYER_ADDRESS;
+        _checkControllerSafe();
         vm.startBroadcast();
 
         deployOFT();
 
         configureRateLimits();
-        configurePeer();
         configureEnforcedOptions();
         configureLibraries();
         configureDVN();
+        // Last: once a peer is set, the endpoint accepts messages verified under the current DVN config, and a
+        // message verified under LayerZero's defaults stays executable after the config changes.
+        configurePeer();
 
         vm.stopBroadcast();
+    }
+
+    /// @dev The timelock deployed here gives the Safe its proposer and executor roles for good. A dry run may
+    ///      happen before the Safe exists, so only that case is a warning.
+    function _checkControllerSafe() internal view {
+        if (DEPLOYMENT_CONTRACT_CONTROLLER.code.length == 0 && !vm.isContext(VmSafe.ForgeContext.ScriptBroadcast)) {
+            console.log("WARNING: controller Safe is not deployed. Run DeployControllerSafe before broadcasting.");
+            return;
+        }
+        _requireControllerSafe(DEPLOYMENT_CONTRACT_CONTROLLER);
     }
 
     function deployOFT() internal {
         console.log("Deploying OFT contract...");
 
-        bytes memory implCreationCode = abi.encodePacked(type(EtherfiOFTUpgradeable).creationCode, abi.encode(DEPLOYMENT_LZ_ENDPOINT));
+        require(DEPLOYMENT_BLOCKED_LIB != address(0), "registry entry has no BLOCKED_LIB");
+        bytes memory implCreationCode = abi.encodePacked(
+            type(EtherfiOFTUpgradeable).creationCode, abi.encode(DEPLOYMENT_LZ_ENDPOINT, DEPLOYMENT_BLOCKED_LIB)
+        );
 
         oftDeployment.implementationAddress = CREATE3.deployCreate3(keccak256("EtherfiOFTUpgradeable-impl"), implCreationCode);
 
@@ -206,12 +221,12 @@ contract DeployOFTScript is Script, L2Constants {
         enforcedOptions.push(EnforcedOptionParam({
             eid: dstEid,
             msgType: 1,
-            options: OptionsBuilder.newOptions().addExecutorLzReceiveOption(170_000, 0)
+            options: DeliveryGas.options(dstEid)
         }));
         enforcedOptions.push(EnforcedOptionParam({
             eid: dstEid,
             msgType: 2,
-            options: OptionsBuilder.newOptions().addExecutorLzReceiveOption(170_000, 0)
+            options: DeliveryGas.options(dstEid)
         }));
     }
 }

@@ -12,10 +12,12 @@ import { SendParam } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oft/interface
 import "../contracts/EtherfiOFTUpgradeable.sol";
 import "../utils/L2Constants.sol";
 import "../utils/LayerZeroHelpers.sol";
+import {DeliveryGas} from "../utils/DeliveryGas.sol";
 
-import "forge-std/Test.sol";
+import {console} from "forge-std/console.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
-contract OFTDeploymentTest is Test, L2Constants {
+contract OFTDeploymentTest is ChainFork, L2Constants {
     using OptionsBuilder for bytes;
 
     /// Verifies the live config of the chain named by TARGET_CHAIN against the registry: peers,
@@ -25,19 +27,15 @@ contract OFTDeploymentTest is Test, L2Constants {
     /// Requires the chain's `peerEids`/`peerOfts`/`peerLimits`/`peerWindows` allow-list in
     /// registry/chains.json — that is the per-pathway policy this asserts. Chains that predate the
     /// allow-list are skipped rather than checked against a guessed expectation.
+    ///
+    /// The enforced options come from registry/policy.json, so this fails on a chain until its OFT controls batch has
+    /// raised the live gas to the policy value.
     function testDeployedOFT() public {
-        if (bytes(DEPLOYMENT_RPC_URL).length == 0) {
-            emit log_named_string("SKIP: no RPC for TARGET_CHAIN (set RPC_URL/RPC_ENV in the registry)", DEPLOYMENT_RPC_URL);
-            vm.skip(true);
-            return;
-        }
         if (DEPLOYMENT_PEER_EIDS.length == 0) {
-            emit log_string("SKIP: TARGET_CHAIN has no peerEids allow-list in registry/chains.json");
-            vm.skip(true);
-            return;
+            vm.skip(true, "TARGET_CHAIN has no peerEids allow-list in registry/chains.json");
         }
 
-        vm.createSelectFork(DEPLOYMENT_RPC_URL);
+        _fork(_targetKey());
         EtherfiOFTUpgradeable oft = EtherfiOFTUpgradeable(DEPLOYMENT_OFT);
 
         console.log("testDeployedOFT: using registry peer allow-list (%d peers)", DEPLOYMENT_PEER_EIDS.length);
@@ -62,8 +60,8 @@ contract OFTDeploymentTest is Test, L2Constants {
             assertEq(outLimit,  peerLimit);
             assertEq(outWindow, peerWindow);
 
-            assertEq(oft.enforcedOptions(peerEid, 1), hex"00030100110100000000000000000000000000029810");
-            assertEq(oft.enforcedOptions(peerEid, 2), hex"00030100110100000000000000000000000000029810");
+            assertEq(oft.enforcedOptions(peerEid, 1), DeliveryGas.options(peerEid));
+            assertEq(oft.enforcedOptions(peerEid, 2), DeliveryGas.options(peerEid));
 
             assertEq(endpoint.getConfig(DEPLOYMENT_OFT, DEPLOYMENT_SEND_LIB_302,    peerEid, 2), expectedUln);
             assertEq(endpoint.getConfig(DEPLOYMENT_OFT, DEPLOYMENT_RECEIVE_LIB_302, peerEid, 2), expectedUln);
@@ -79,6 +77,13 @@ contract OFTDeploymentTest is Test, L2Constants {
             // Anything above the configured limit should revert.
             _sendCrossChain(DEPLOYMENT_PEER_EIDS[i], DEPLOYMENT_OFT, DEPLOYMENT_PEER_LIMITS[i] + 1 ether, true);
         }
+    }
+
+    function _targetKey() internal view returns (string memory) {
+        string memory key = _targetChain();
+        string memory aliasPath = string.concat(".chainKeyAliases.", key);
+        string memory registryPolicy = vm.readFile("registry/policy.json");
+        return vm.keyExistsJson(registryPolicy, aliasPath) ? vm.parseJsonString(registryPolicy, aliasPath) : key;
     }
 
     // A helper function to send weETH cross chain

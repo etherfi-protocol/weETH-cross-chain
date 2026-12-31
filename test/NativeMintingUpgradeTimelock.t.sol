@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.13;
 
-import "forge-std/Test.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
 // OZ v5 ProxyAdmin surface (these admins expose upgradeAndCall + Ownable).
 interface IProxyAdmin {
     function owner() external view returns (address);
-    function transferOwnership(address newOwner) external;
     function upgradeAndCall(address proxy, address impl, bytes calldata data) external payable;
 }
 
-// Fork test for the native-minting upgrade-authority transfer on Ethereum and
-// Optimism: move each ProxyAdmin from the controller Safe to the upgrade
-// timelock, then prove the Safe can no longer upgrade. These are exactly the
-// transactions encoded in:
+// The native-minting ProxyAdmins on Ethereum and Optimism belong to the upgrade timelock, and the controller Safe that
+// held them before cannot upgrade. The bundles that moved them:
 //   output/ethereum-NativeMinting-ProxyAdmin-ToTimelock.json   (L1 controller Safe)
 //   output/optimism-NativeMinting-ProxyAdmin-ToTimelock.json   (OP controller Safe)
 //
-// Run:
+// Run (reads WEETH_RPC_<chain>, or the registry RPC):
 //   forge test --match-path test/NativeMintingUpgradeTimelock.t.sol -vv
-//   (override forks with L1_FORK_RPC / OP_FORK_RPC if the defaults are throttled)
-contract NativeMintingUpgradeTimelockTest is Test {
+contract NativeMintingUpgradeTimelockTest is ChainFork {
+    bytes32 constant ADMIN_SLOT = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
+
     // --- Ethereum ---
     address constant ETH_SAFE = 0x2aCA71020De61bb532008049e1Bd41E451aE8AdC; // L1 controller Safe
     address constant ETH_TIMELOCK = 0x9f26d4C958fD811A1F59B01B86Be7dFFc9d20761; // L1 upgrade timelock
@@ -37,32 +36,25 @@ contract NativeMintingUpgradeTimelockTest is Test {
     address constant OP_RATELIMITER = 0x9685Ff6E421F163A9A2FbB831F28344f8e4a964a;
     address constant OP_RATELIMITER_PA = 0xc706AC2F5c9332890A7DC37837675ed3dd116416;
 
-    // Transfer a ProxyAdmin from `safe` to `timelock` and prove the move revoked
-    // the Safe's upgrade power.
-    function _transferAndVerify(address pa, address proxy, address safe, address timelock) internal {
-        assertEq(IProxyAdmin(pa).owner(), safe, "pre: admin owner is not the Safe");
+    /// @dev The ProxyAdmin really administers the proxy, the timelock owns it and the Safe is refused.
+    function _assertOnlyTimelockUpgrades(address pa, address proxy, address safe, address timelock) internal {
+        assertEq(address(uint160(uint256(vm.load(proxy, ADMIN_SLOT)))), pa, "not the admin of the proxy");
+        assertEq(IProxyAdmin(pa).owner(), timelock, "admin owner is not the timelock");
 
         vm.prank(safe);
-        IProxyAdmin(pa).transferOwnership(timelock);
-        assertEq(IProxyAdmin(pa).owner(), timelock, "post: admin owner is not the timelock");
-
-        // the Safe can no longer drive an upgrade (onlyOwner now reverts)
-        vm.prank(safe);
-        vm.expectRevert();
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, safe));
         IProxyAdmin(pa).upgradeAndCall(proxy, address(0xdEaD), "");
     }
 
-    function test_ethereum_native_minting_admin_to_timelock() public {
-        vm.createSelectFork(vm.envOr("L1_FORK_RPC", string("https://ethereum-rpc.publicnode.com")));
-        // L1 receiver + dummy-token admins are already timelock-owned; only the
-        // shared L1 sync pool admin still sits on the Safe.
-        _transferAndVerify(L1_SYNCPOOL_PA, L1_SYNCPOOL, ETH_SAFE, ETH_TIMELOCK);
+    function test_ethereum_native_minting_admin_belongs_to_the_timelock() public {
+        _fork("ethereum");
+        _assertOnlyTimelockUpgrades(L1_SYNCPOOL_PA, L1_SYNCPOOL, ETH_SAFE, ETH_TIMELOCK);
     }
 
-    function test_optimism_native_minting_admins_to_timelock() public {
-        vm.createSelectFork(vm.envOr("OP_FORK_RPC", string("https://optimism-rpc.publicnode.com")));
-        _transferAndVerify(OP_SYNCPOOL_PA, OP_SYNCPOOL, OP_SAFE, OP_TIMELOCK);
-        _transferAndVerify(OP_EXCHRATE_PA, OP_EXCHRATE, OP_SAFE, OP_TIMELOCK);
-        _transferAndVerify(OP_RATELIMITER_PA, OP_RATELIMITER, OP_SAFE, OP_TIMELOCK);
+    function test_optimism_native_minting_admins_belong_to_the_timelock() public {
+        _fork("op");
+        _assertOnlyTimelockUpgrades(OP_SYNCPOOL_PA, OP_SYNCPOOL, OP_SAFE, OP_TIMELOCK);
+        _assertOnlyTimelockUpgrades(OP_EXCHRATE_PA, OP_EXCHRATE, OP_SAFE, OP_TIMELOCK);
+        _assertOnlyTimelockUpgrades(OP_RATELIMITER_PA, OP_RATELIMITER, OP_SAFE, OP_TIMELOCK);
     }
 }

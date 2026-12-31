@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "forge-std/Test.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 import "forge-std/console.sol";
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -17,24 +17,18 @@ import "../contracts/libraries/Constants.sol";
 import "../interfaces/IWeEth.sol";
 
 import "../utils/L2Constants.sol";
-import "../utils/GnosisHelpers.sol";
 import "../utils/LayerZeroHelpers.sol";
 
-contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
+/// @dev Native minting on Optimism as it is live: a deposit and sync on L2, then both inbound paths on L1.
+/// Reads WEETH_RPC_<chain>, or the registry RPC.
+contract NativeMintingOPStackForkTest is ChainFork, L2Constants {
 
     // ================================================================
     //                    L2: Deposit and Sync
     // ================================================================
 
     function testOPStackL2DepositAndSync() public {
-        vm.createSelectFork(OP.RPC_URL);
-
-        // Execute the generated gnosis config transactions on the deployed contracts
-        executeGnosisTransactionBundle("./output/op_L2_GrantMinter.json", OP.L2_CONTRACT_CONTROLLER_SAFE);
-        executeGnosisTransactionBundle("./output/op_L2_SetMinSync.json", OP.L2_CONTRACT_CONTROLLER_SAFE);
-
-        // Let the bucket rate limiter refill after fresh deployment
-        vm.warp(block.timestamp + 1 hours);
+        _fork("op");
 
         L2OPStackSyncPoolETHUpgradeable syncPool = L2OPStackSyncPoolETHUpgradeable(payable(OP.L2_SYNC_POOL));
 
@@ -53,7 +47,10 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
         vm.expectRevert(L2BaseSyncPoolUpgradeable.L2BaseSyncPool__InvalidAmountIn.selector);
         syncPool.deposit{value: 0.01 ether}(Constants.ETH_ADDRESS, depositAmount, 0);
 
-        // --- Deposit ETH ---
+        // --- Deposit ETH, on top of what the live pool has not synced yet ---
+        uint256 pendingIn = syncPool.getTokenData(Constants.ETH_ADDRESS).unsyncedAmountIn;
+        uint256 pendingOut = syncPool.getTokenData(Constants.ETH_ADDRESS).unsyncedAmountOut;
+        uint256 poolBalance = address(syncPool).balance;
         vm.startPrank(user);
         uint256 amountOut = syncPool.deposit{value: depositAmount}(Constants.ETH_ADDRESS, depositAmount, 0);
         vm.stopPrank();
@@ -63,7 +60,7 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
 
         assertGt(amountOut, 0, "No weETH minted");
         assertEq(IERC20(OP.L2_OFT).balanceOf(user), amountOut, "User weETH balance mismatch");
-        assertEq(address(syncPool).balance, depositAmount, "SyncPool should hold deposited ETH");
+        assertEq(address(syncPool).balance, poolBalance + depositAmount, "SyncPool should hold deposited ETH");
 
         // --- Sync to L1 (sends LZ fast message + OP bridge slow message) ---
         vm.startPrank(user);
@@ -78,23 +75,19 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
         console.log("Synced amountIn:", unsyncedIn);
         console.log("Synced amountOut:", unsyncedOut);
 
-        assertEq(unsyncedIn, depositAmount, "Synced amountIn should match deposit");
-        assertEq(unsyncedOut, amountOut, "Synced amountOut should match minted");
-        assertEq(address(syncPool).balance, 0, "SyncPool should be empty after sync");
+        assertEq(unsyncedIn, pendingIn + depositAmount, "Synced amountIn should include the deposit");
+        assertEq(unsyncedOut, pendingOut + amountOut, "Synced amountOut should include the minted weETH");
+        assertEq(address(syncPool).balance, poolBalance - pendingIn, "SyncPool should send out all unsynced ETH");
     }
 
     // ================================================================
     //       L1: Fast Path (LZ) + Slow Path (Bridge Receiver)
     // ================================================================
 
+    /// @dev The live Liquifier uses Cancun opcodes, and foundry.toml builds for Shanghai.
+    /// forge-config: default.evm_version = "cancun"
     function testOPStackL1InboundSync() public {
-        vm.createSelectFork(L1_RPC_URL);
-
-        // Execute the generated gnosis timelock + controller config transactions
-        executeGnosisTransactionBundle("./output/op_L1_TimelockSchedule.json", L1_TIMELOCK_GNOSIS);
-        vm.warp(block.timestamp + 3 days);
-        executeGnosisTransactionBundle("./output/op_L1_TimelockExecute.json", L1_TIMELOCK_GNOSIS);
-        executeGnosisTransactionBundle("./output/op_L1_ControllerConfig.json", L1_CONTRACT_CONTROLLER);
+        _fork("ethereum");
 
         EtherfiL1SyncPoolETH l1SyncPool = EtherfiL1SyncPoolETH(L1_SYNC_POOL);
         DummyTokenUpgradeable dummyToken = DummyTokenUpgradeable(OP.L1_DUMMY_TOKEN);
@@ -102,8 +95,11 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
         uint256 amountIn = 1 ether;
         uint256 amountOut = IWeEth(L1_WEETH).getWeETHByeETH(amountIn);
 
+        uint256 poolEth = L1_SYNC_POOL.balance; // the slow path swaps this too
+        uint256 liquifierDummies = dummyToken.balanceOf(l1SyncPool.getLiquifier());
         _testFastPath(l1SyncPool, dummyToken, amountIn, amountOut);
-        _testSlowPath(l1SyncPool, dummyToken, amountIn, amountOut);
+        _testSlowPath(dummyToken, amountIn, amountOut);
+        assertEq(dummyToken.balanceOf(l1SyncPool.getLiquifier()), liquifierDummies - poolEth, "Bridged ETH should replace the dummy tokens");
     }
 
     // ================================================================
@@ -118,6 +114,7 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
     ) internal {
         address lockBox = l1SyncPool.getLockBox();
         uint256 lockBoxWeETHBefore = IERC20(L1_WEETH).balanceOf(lockBox);
+        uint256 liquifierBefore = dummyToken.balanceOf(l1SyncPool.getLiquifier());
 
         Origin memory origin = Origin({
             srcEid: OP.L2_EID,
@@ -131,12 +128,12 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
 
         assertEq(
             dummyToken.balanceOf(l1SyncPool.getLiquifier()),
-            amountIn,
+            liquifierBefore + amountIn,
             "Dummy tokens should be deposited in liquifier"
         );
 
         uint256 lockBoxWeETHAfter = IERC20(L1_WEETH).balanceOf(lockBox);
-        assertGt(lockBoxWeETHAfter, lockBoxWeETHBefore, "Lockbox should have more weETH after fast path");
+        assertApproxEqAbs(lockBoxWeETHAfter - lockBoxWeETHBefore, amountOut, 2, "Lockbox should receive the minted weETH");
         console.log("Fast path - weETH to lockbox:", lockBoxWeETHAfter - lockBoxWeETHBefore);
     }
 
@@ -145,13 +142,13 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
     // ================================================================
 
     function _testSlowPath(
-        EtherfiL1SyncPoolETH l1SyncPool,
         DummyTokenUpgradeable dummyToken,
         uint256 amountIn,
         uint256 amountOut
     ) internal {
         L1ScrollReceiverETHUpgradeable receiver = L1ScrollReceiverETHUpgradeable(OP.L1_RECEIVER);
         uint256 dummySupplyBefore = dummyToken.totalSupply();
+        uint256 swapped = L1_SYNC_POOL.balance + amountIn;
 
         bytes memory bridgeMessage = abi.encode(
             OP.L2_EID, keccak256("op-slow-sync"), Constants.ETH_ADDRESS, amountIn, amountOut
@@ -169,13 +166,7 @@ contract NativeMintingOPStackForkTest is Test, L2Constants, GnosisHelpers {
         receiver.onMessageReceived{value: amountIn}(bridgeMessage);
 
         uint256 dummySupplyAfter = dummyToken.totalSupply();
-        assertLt(dummySupplyAfter, dummySupplyBefore, "Dummy token supply should decrease after slow path");
+        assertEq(dummySupplyBefore - dummySupplyAfter, swapped, "Slow path should burn the bridged amount");
         console.log("Slow path - dummy tokens burned:", dummySupplyBefore - dummySupplyAfter);
-
-        assertEq(
-            dummyToken.balanceOf(l1SyncPool.getLiquifier()),
-            0,
-            "Liquifier dummy balance should be zero after slow path"
-        );
     }
 }

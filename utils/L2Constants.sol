@@ -66,6 +66,8 @@ contract L2Constants {
     address public DEPLOYMENT_LZ_ENDPOINT;
     address public DEPLOYMENT_SEND_LIB_302;
     address public DEPLOYMENT_RECEIVE_LIB_302;
+    // LayerZero's BlockedMessageLib, a constructor argument of the OFT implementation. Zero when the entry has none.
+    address public DEPLOYMENT_BLOCKED_LIB;
     string  public DEPLOYMENT_RPC_URL;
     // 4-of-4 DVN array (sorted ascending by address — LZ reverts LZ_ULN_Unsorted otherwise)
     address[4] public DEPLOYMENT_DVNS;
@@ -115,6 +117,7 @@ contract L2Constants {
     string constant L1_RPC_URL = "https://mainnet.gateway.tenderly.co";
     uint32 constant L1_EID = 30101;
     address constant L1_ENDPOINT = 0x1a44076050125825900e736c501f859c50fE728c;
+    address constant L1_BLOCKED_LIB = 0x1ccBf0db9C192d969de57E25B3fF09A25bb1D862;
     address constant ETH_ADDRESS = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
     address constant L1_WEETH = 0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee;
     address constant L1_CONTRACT_CONTROLLER = 0x2aCA71020De61bb532008049e1Bd41E451aE8AdC;
@@ -151,13 +154,19 @@ contract L2Constants {
     // Construct an array of all the L2s that are currently supported
     ConfigPerL2[] L2s;
 
-    // Loads deployment target from registry/chains.json using TARGET_CHAIN env var.
+    // The registry key of the deployment target. A test overrides it instead of setting TARGET_CHAIN, which every
+    // parallel test shares.
+    function _targetChain() internal view virtual returns (string memory) {
+        return Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).envOr("TARGET_CHAIN", string(""));
+    }
+
+    // Loads the deployment target from registry/chains.json.
     // TARGET_CHAIN is required — reverts if unset.
     // RPC_URL is optional (may be absent for chains without a public RPC).
     function _loadTarget() internal {
         // Access cheatcodes via the magic address; works in Script and Test contexts.
         Vm _vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-        string memory key = _vm.envOr("TARGET_CHAIN", string(""));
+        string memory key = _targetChain();
         require(bytes(key).length > 0, "TARGET_CHAIN env var required");
         string memory j = _vm.readFile("registry/chains.json");
 
@@ -178,6 +187,9 @@ contract L2Constants {
         DEPLOYMENT_LZ_ENDPOINT     = _vm.parseJsonAddress(j, string.concat(b, "L2_ENDPOINT"));
         DEPLOYMENT_SEND_LIB_302    = _vm.parseJsonAddress(j, string.concat(b, "SEND_302"));
         DEPLOYMENT_RECEIVE_LIB_302 = _vm.parseJsonAddress(j, string.concat(b, "RECEIVE_302"));
+        if (_vm.keyExistsJson(j, string.concat(b, "BLOCKED_LIB"))) {
+            DEPLOYMENT_BLOCKED_LIB = _vm.parseJsonAddress(j, string.concat(b, "BLOCKED_LIB"));
+        }
         // RPC: the registry carries a public endpoint for most chains. Chains whose RPC needs an
         // API key carry RPC_ENV instead, so the secret stays in .env and out of git.
         if (_vm.keyExistsJson(j, string.concat(b, "RPC_URL"))) {
@@ -486,7 +498,7 @@ contract L2Constants {
         L2_SYNC_POOL: 0xC9475e18E2C5C26EA6ADCD55fabE07920beA887e,
         L2_SYNC_POOL_RATE_LIMITER: 0x9685Ff6E421F163A9A2FbB831F28344f8e4a964a,
         L2_EXCHANGE_RATE_PROVIDER: 0xAaE0d7D8147C9f2C39A0B19974f8E684fA2bbA6f,
-        L2_PRICE_ORACLE: 0xb4479d436DDa5c1A79bD88D282725615202406E3,
+        L2_PRICE_ORACLE: 0x72EC6bF88effEd88290C66DCF1bE2321d80502f5,
         L2_MESSENGER: 0x4200000000000000000000000000000000000007,
 
         L1_MESSENGER: 0x25ace71c97B33Cc4729CF772ae268934F7ab5fA1,

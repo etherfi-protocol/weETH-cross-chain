@@ -12,22 +12,23 @@ import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpoin
 import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLibManager.sol";
 import "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/utils/RateLimiter.sol";
 import "@layerzerolabs/lz-evm-oapp-v2/contracts-upgradeable/oapp/interfaces/IOAppOptionsType3.sol";
-import { OptionsBuilder } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/libs/OptionsBuilder.sol";
 import "@layerzerolabs/lz-evm-oapp-v2/contracts/oft/interfaces/IOFT.sol";
 
 import "../../contracts/EtherfiOFTUpgradeable.sol";
-import "../../utils/L2Constants.sol";
+import {OFTCodeCheck} from "./OFTCodeCheck.sol";
 
 // forge script scripts/oft-deployment/03_OFTOwnershipTransfer.s.sol:OFTOwnershipTransfer --rpc-url "deployment rpc" --sender 0x8D5AAc5d3d5cda4c404fA7ee31B0822B648Bb150 --ledger 
-contract OFTOwnershipTransfer is Script, L2Constants {
+/// Compares every contract it hands over or hands to with a local build first, and checks the controller Safe.
+contract OFTOwnershipTransfer is Script, OFTCodeCheck {
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
     bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
 
-    using OptionsBuilder for bytes;
     address scriptDeployer;
 
     function run() public {
         scriptDeployer = DEPLOYER_ADDRESS;
+        _requireDeployedCode();
+        _requireControllerSafe(DEPLOYMENT_CONTRACT_CONTROLLER);
         vm.startBroadcast();
 
         EtherfiOFTUpgradeable oft = EtherfiOFTUpgradeable(DEPLOYMENT_OFT);

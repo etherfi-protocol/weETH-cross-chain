@@ -11,11 +11,17 @@ import "../contracts/EtherfiOFTUpgradeable.sol";
 import "../contracts/EtherfiOFTAdapterUpgradeable.sol";
 import "../contracts/PairwiseRateLimiter.sol";
 import "../utils/LayerZeroHelpers.sol";
+import {DeliveryGas} from "../utils/DeliveryGas.sol";
 
-import "forge-std/Test.sol";
+import {console} from "forge-std/console.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
 interface IEndpointDelegates {
     function delegates(address oapp) external view returns (address);
+}
+
+interface IOFTPeer {
+    function peers(uint32 eid) external view returns (bytes32);
 }
 
 interface ILzReceiver {
@@ -30,16 +36,15 @@ interface ILzReceiver {
 
 /**
  * @title RobinhoodRoundTrip
- * @notice Forks every chain in the Robinhood weETH OFT mesh and proves the bridge works
- *         BOTH WAYS once the #574 reverse-wiring config is applied:
- *           - outbound  chain -> Robinhood  (exercises that chain's OUTBOUND rate limit via _debit)
- *           - inbound   Robinhood -> chain  (exercises that chain's INBOUND rate limit via _credit)
- *         and that an unset rate limit reverts (the bug this guards against).
+ * @notice Bridges on the live Ethereum, Base and Optimism lanes to Robinhood, both ways: a send uses the lane's
+ *         outbound limit, a delivery its inbound limit, and an amount over either limit reverts. On the block before
+ *         those lanes were wired, the same wiring without rate limits reverts both ways.
  *
- *   ROBINHOOD_MAINNET_RPC_URL=... TARGET_CHAIN=robinhood \
- *   forge test --match-contract RobinhoodRoundTrip -vv
+ *   TARGET_CHAIN=robinhood forge test --match-contract RobinhoodRoundTrip -vv
+ *
+ * Reads WEETH_RPC_<chain>, or the registry RPC. The tests on past blocks need WEETH_RPC_<chain> with archive state.
  */
-contract RobinhoodRoundTrip is Test {
+contract RobinhoodRoundTrip is ChainFork {
     // -------- Robinhood (the new chain) --------
     uint32  constant RH_EID      = 30416;
     address constant RH_OFT      = 0xA3D68b74bF0528fdD07263c60d6488749044914b;
@@ -51,11 +56,9 @@ contract RobinhoodRoundTrip is Test {
     uint256 constant RL_LIMIT  = 1000 ether;
     uint256 constant RL_WINDOW = 14400;
 
-    bytes constant ENFORCED_OPT = hex"00030100110100000000000000000000000000029810"; // 170k lzReceive
-
     struct ChainCfg {
-        string  name;
-        string  rpc;
+        string  name;       // registry key
+        uint256 blockBeforeWiring;
         uint32  eid;
         address oft;        // OFT (L2) or adapter (L1)
         address endpoint;
@@ -66,9 +69,9 @@ contract RobinhoodRoundTrip is Test {
         address[4] dvns;    // sorted ascending
     }
 
-    function _eth() internal view returns (ChainCfg memory c) {
+    function _eth() internal pure returns (ChainCfg memory c) {
         c.name = "ethereum";
-        c.rpc = vm.envOr("ETH_MAINNET_RPC_URL", string("https://mainnet.gateway.tenderly.co"));
+        c.blockBeforeWiring = 25418959;
         c.eid = 30101;
         c.oft = 0xcd2eb13D6831d4602D80E5db9230A57596CDCA63;
         c.endpoint = 0x1a44076050125825900e736c501f859c50fE728c;
@@ -84,9 +87,9 @@ contract RobinhoodRoundTrip is Test {
         ];
     }
 
-    function _base() internal view returns (ChainCfg memory c) {
+    function _base() internal pure returns (ChainCfg memory c) {
         c.name = "base";
-        c.rpc = vm.envOr("BASE_MAINNET_RPC_URL", string("https://mainnet.base.org"));
+        c.blockBeforeWiring = 48067965;
         c.eid = 30184;
         c.oft = 0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A;
         c.endpoint = 0x1a44076050125825900e736c501f859c50fE728c;
@@ -102,9 +105,9 @@ contract RobinhoodRoundTrip is Test {
         ];
     }
 
-    function _op() internal view returns (ChainCfg memory c) {
-        c.name = "optimism";
-        c.rpc = vm.envOr("OP_MAINNET_RPC_URL", string("https://optimism-rpc.publicnode.com"));
+    function _op() internal pure returns (ChainCfg memory c) {
+        c.name = "op";
+        c.blockBeforeWiring = 153663266;
         c.eid = 30111;
         c.oft = 0x5A7fACB970D094B6C7FF1df0eA68D99E6e73CBFF;
         c.endpoint = 0x1a44076050125825900e736c501f859c50fE728c;
@@ -121,21 +124,21 @@ contract RobinhoodRoundTrip is Test {
     }
 
     // ------------------------------------------------------------------
-    // Tests: each existing chain <-> Robinhood, both directions
+    // Tests: each live lane to Robinhood, both directions
     // ------------------------------------------------------------------
 
     function testEthereumRoundTrip() public { _roundTrip(_eth()); }
     function testBaseRoundTrip() public { _roundTrip(_base()); }
     function testOptimismRoundTrip() public { _roundTrip(_op()); }
 
-    // Proves the bug: same config minus the rate-limit calls -> both directions revert.
-    function testEthereumRevertsWithoutRateLimits() public { _provesBug(_eth()); }
-    function testBaseRevertsWithoutRateLimits() public { _provesBug(_base()); }
-    function testOptimismRevertsWithoutRateLimits() public { _provesBug(_op()); }
+    // The lane wired without its rate limits: both directions revert.
+    function testEthereumRevertsWithoutRateLimits() public { _revertsWithoutRateLimits(_eth()); }
+    function testBaseRevertsWithoutRateLimits() public { _revertsWithoutRateLimits(_base()); }
+    function testOptimismRevertsWithoutRateLimits() public { _revertsWithoutRateLimits(_op()); }
 
     // Robinhood side ("fro"): config already live from deployment; bridge to/from every peer.
     function testRobinhoodToAndFroAllPeers() public {
-        vm.createSelectFork(vm.envString("ROBINHOOD_MAINNET_RPC_URL"));
+        _fork("robinhood");
         // Robinhood's live rate limits were checkpointed at config time; ensure the fork clock is
         // past that so the linear-decay math (block.timestamp - lastUpdated) never underflows.
         if (block.timestamp < 1790000000) vm.warp(1790000000);
@@ -153,104 +156,19 @@ contract RobinhoodRoundTrip is Test {
     }
 
     // ------------------------------------------------------------------
-    // END-TO-END: replay the EXACT proposed 3CP Safe transactions (schedule -> warp past the
-    // timelock delay -> execute, or direct Safe calls), THEN bridge on the same post-execution
-    // fork. This proves the literal bytes signers approve make every configured pathway work.
-    //
-    // Point PROPOSAL_DIR at the queued/<N> folder (per-chain subfolders):
-    //   PROPOSAL_DIR=/abs/path/3CP-secure/queued/574 \
-    //   ETH_MAINNET_RPC_URL=… BASE_MAINNET_RPC_URL=… OP_MAINNET_RPC_URL=… \
-    //   forge test --match-test testProposalEndToEnd -vv
-    // ------------------------------------------------------------------
-
-    uint256 constant TIMELOCK_DELAY = 172800; // L1 operating timelock minDelay (2 days)
-
-    function testProposalEndToEnd_AllChains() public {
-        string memory dir = vm.envOr("PROPOSAL_DIR", string(""));
-        if (bytes(dir).length == 0) {
-            console.log("SKIP testProposalEndToEnd: set PROPOSAL_DIR to the queued/<N> folder");
-            return;
-        }
-
-        // Base — direct Safe call (OFT owned by the controller Safe).
-        ChainCfg memory b = _base();
-        vm.createSelectFork(b.rpc);
-        _applyDirectProposal(string.concat(dir, "/base/base.json"));
-        _assertBridges(b, "base");
-
-        // Optimism — direct Safe call.
-        ChainCfg memory o = _op();
-        vm.createSelectFork(o.rpc);
-        _applyDirectProposal(string.concat(dir, "/optimism/optimism.json"));
-        _assertBridges(o, "optimism");
-
-        // Ethereum — timelock: scheduleBatch -> warp past delay -> executeBatch.
-        ChainCfg memory e = _eth();
-        vm.createSelectFork(e.rpc);
-        _applyTimelockProposal(
-            string.concat(dir, "/ethereum/ethereum-schedule.json"),
-            string.concat(dir, "/ethereum/ethereum-execute.json")
-        );
-        _assertBridges(e, "ethereum");
-    }
-
-    // Replay every transaction in a Safe-tx-builder JSON, sent by its declared safeAddress.
-    function _applyProposalFile(string memory path) internal {
-        string memory json = vm.readFile(path);
-        address safe = vm.parseJsonAddress(json, ".safeAddress");
-        uint256 i = 0;
-        while (vm.keyExistsJson(json, string.concat(".transactions[", vm.toString(i), "].to"))) {
-            address to = vm.parseJsonAddress(json, string.concat(".transactions[", vm.toString(i), "].to"));
-            bytes memory data = vm.parseJsonBytes(json, string.concat(".transactions[", vm.toString(i), "].data"));
-            vm.prank(safe);
-            (bool ok, bytes memory ret) = to.call(data);
-            if (!ok) {
-                console.log("proposal tx %d reverted in %s", i, path);
-                assembly { revert(add(ret, 0x20), mload(ret)) }
-            }
-            i++;
-        }
-        console.log("   applied %d proposal txns (safe %s)", i, safe);
-    }
-
-    function _applyDirectProposal(string memory path) internal {
-        _applyProposalFile(path);
-    }
-
-    function _applyTimelockProposal(string memory schedulePath, string memory executePath) internal {
-        _applyProposalFile(schedulePath);          // Safe -> timelock.scheduleBatch
-        vm.warp(block.timestamp + TIMELOCK_DELAY + 1);
-        _applyProposalFile(executePath);           // Safe -> timelock.executeBatch (after delay)
-    }
-
-    // After the real proposal executed on this fork: limits are non-zero and the bridge works both ways.
-    function _assertBridges(ChainCfg memory c, string memory label) internal {
-        (,, uint256 inLim,) = PairwiseRateLimiter(c.oft).inboundRateLimits(RH_EID);
-        (,, uint256 outLim,) = PairwiseRateLimiter(c.oft).outboundRateLimits(RH_EID);
-        assertGt(inLim, 0, "inbound limit unset after proposal");
-        assertGt(outLim, 0, "outbound limit unset after proposal");
-
-        _send(c.oft, c.weeth, RH_EID, 1 ether, false);
-        _send(c.oft, c.weeth, RH_EID, inLim + 1 ether, true);
-        _deliver(c.oft, c.weeth, c.endpoint, RH_EID, RH_OFT, 1 ether, false);
-        _deliver(c.oft, c.weeth, c.endpoint, RH_EID, RH_OFT, inLim + 1 ether, true);
-        console.log("   ok (post-proposal): %s <-> Robinhood both ways; over-limit reverts", label);
-    }
-
-    // ------------------------------------------------------------------
-    // Core round-trip on an existing chain's fork
+    // Core checks on an existing chain's fork
     // ------------------------------------------------------------------
 
     function _roundTrip(ChainCfg memory c) internal {
-        vm.createSelectFork(c.rpc);
-        _applyReverseWiring(c, true);
-        console.log("== %s <-> Robinhood (with rate limits) ==", c.name);
+        _fork(c.name);
+        console.log("== %s <-> Robinhood ==", c.name);
 
-        // sanity: limits are non-zero both ways
-        (,, uint256 inLim,) = PairwiseRateLimiter(c.oft).inboundRateLimits(RH_EID);
-        (,, uint256 outLim,) = PairwiseRateLimiter(c.oft).outboundRateLimits(RH_EID);
+        (,, uint256 inLim, uint256 inWindow) = PairwiseRateLimiter(c.oft).inboundRateLimits(RH_EID);
+        (,, uint256 outLim, uint256 outWindow) = PairwiseRateLimiter(c.oft).outboundRateLimits(RH_EID);
         assertEq(inLim, RL_LIMIT, "inbound limit");
         assertEq(outLim, RL_LIMIT, "outbound limit");
+        assertEq(inWindow, RL_WINDOW, "inbound window");
+        assertEq(outWindow, RL_WINDOW, "outbound window");
 
         // outbound chain -> Robinhood: 1 weETH ok, over-limit reverts
         _send(c.oft, c.weeth, RH_EID, 1 ether, false);
@@ -263,20 +181,19 @@ contract RobinhoodRoundTrip is Test {
         console.log("   ok: Robinhood -> %s receive (1 weETH); over-limit reverts", c.name);
     }
 
-    function _provesBug(ChainCfg memory c) internal {
-        vm.createSelectFork(c.rpc);
-        _applyReverseWiring(c, false); // NO rate limits -> pathway stays at limit 0
-        console.log("== %s <-> Robinhood (NO rate limits - expect reverts) ==", c.name);
-        _send(c.oft, c.weeth, RH_EID, 1 ether, true);                    // OutboundRateLimitExceeded
-        _deliver(c.oft, c.weeth, c.endpoint, RH_EID, RH_OFT, 1 ether, true); // InboundRateLimitExceeded
-        console.log("   confirmed: both directions revert without rate-limit config");
+    function _revertsWithoutRateLimits(ChainCfg memory c) internal {
+        _forkAt(c.name, c.blockBeforeWiring);
+        assertEq(IOFTPeer(c.oft).peers(RH_EID), bytes32(0), "lane is already wired");
+        _wireWithoutRateLimits(c);
+        _send(c.oft, c.weeth, RH_EID, 1 ether, true);
+        _deliver(c.oft, c.weeth, c.endpoint, RH_EID, RH_OFT, 1 ether, true);
     }
 
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
-    function _applyReverseWiring(ChainCfg memory c, bool withRateLimits) internal {
+    function _wireWithoutRateLimits(ChainCfg memory c) internal {
         // Precompute everything that touches a public library (delegatecall) BEFORE pranking —
         // a delegatecall between vm.prank and the target call would consume the prank.
         address owner = EtherfiOFTUpgradeable(c.oft).owner();
@@ -284,22 +201,15 @@ contract RobinhoodRoundTrip is Test {
         bytes32 peerB32 = LayerZeroHelpers._toBytes32(RH_OFT);
         bytes memory uln = LayerZeroHelpers._getExpectedUln4(c.dvns);
 
-        PairwiseRateLimiter.RateLimitConfig[] memory rl = new PairwiseRateLimiter.RateLimitConfig[](1);
-        rl[0] = PairwiseRateLimiter.RateLimitConfig({ peerEid: RH_EID, limit: RL_LIMIT, window: RL_WINDOW });
-
         EnforcedOptionParam[] memory eo = new EnforcedOptionParam[](2);
-        eo[0] = EnforcedOptionParam({ eid: RH_EID, msgType: 1, options: ENFORCED_OPT });
-        eo[1] = EnforcedOptionParam({ eid: RH_EID, msgType: 2, options: ENFORCED_OPT });
+        eo[0] = EnforcedOptionParam({ eid: RH_EID, msgType: 1, options: DeliveryGas.options(RH_EID) });
+        eo[1] = EnforcedOptionParam({ eid: RH_EID, msgType: 2, options: DeliveryGas.options(RH_EID) });
 
         SetConfigParam[] memory params = new SetConfigParam[](1);
         params[0] = SetConfigParam({ eid: RH_EID, configType: 2, config: uln });
 
         vm.startPrank(owner);
         EtherfiOFTUpgradeable(c.oft).setPeer(RH_EID, peerB32);
-        if (withRateLimits) {
-            EtherfiOFTUpgradeable(c.oft).setInboundRateLimits(rl);
-            EtherfiOFTUpgradeable(c.oft).setOutboundRateLimits(rl);
-        }
         EtherfiOFTUpgradeable(c.oft).setEnforcedOptions(eo);
         vm.stopPrank();
 
@@ -328,22 +238,10 @@ contract RobinhoodRoundTrip is Test {
             oftCmd: ""
         });
 
-        if (expectRevert) {
-            vm.prank(sender);
-            // fee quote may itself revert post-debit; wrap the whole call
-            try IOFT(oft).quoteSend(p, false) returns (MessagingFee memory fee) {
-                vm.prank(sender);
-                vm.expectRevert();
-                IOFT(oft).send{value: fee.nativeFee}(p, fee, sender);
-            } catch {
-                // quoteSend reverted -> pathway unusable, also acceptable proof
-            }
-            return;
-        }
-
-        MessagingFee memory fee2 = IOFT(oft).quoteSend(p, false);
+        MessagingFee memory fee = IOFT(oft).quoteSend(p, false);
+        if (expectRevert) vm.expectRevert(PairwiseRateLimiter.OutboundRateLimitExceeded.selector);
         vm.prank(sender);
-        IOFT(oft).send{value: fee2.nativeFee}(p, fee2, sender);
+        IOFT(oft).send{value: fee.nativeFee}(p, fee, sender);
     }
 
     // Inbound: impersonate the endpoint and deliver an OFT message from `srcOft` on `srcEid`.
@@ -354,7 +252,7 @@ contract RobinhoodRoundTrip is Test {
         bytes memory message = abi.encodePacked(LayerZeroHelpers._toBytes32(recipient), amountSD);
         Origin memory origin = Origin({ srcEid: srcEid, sender: LayerZeroHelpers._toBytes32(srcOft), nonce: 1 });
 
-        if (expectRevert) vm.expectRevert();
+        if (expectRevert) vm.expectRevert(PairwiseRateLimiter.InboundRateLimitExceeded.selector);
         vm.prank(endpoint);
         ILzReceiver(oft).lzReceive(origin, keccak256("rt-guid"), message, address(0), "");
 

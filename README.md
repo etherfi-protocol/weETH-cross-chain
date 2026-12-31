@@ -16,6 +16,7 @@ in the adapter.
 |------|------|-----------|
 | OFT | `contracts/` | `EtherfiOFTUpgradeable` (L2 token), `EtherFiOFTAdapterUpgradeable` (mainnet lockbox) |
 | Rate limiting | `contracts/` | `PairwiseRateLimiter`, `PausableUntil` |
+| OFT controls | `contracts/` | `OFTControls` (lane pause, allowlist, credit redirect, message operator calls) |
 | Governance | `contracts/` | `EtherFiTimelock` |
 | Native minting | `contracts/native-minting/` | `EtherfiL1SyncPoolETH`, `EtherfiL2ExchangeRateProvider`, `BucketRateLimiter`, `DummyTokenUpgradeable` |
 | L2 sync pools | `contracts/native-minting/l2-syncpools/` | OP Stack, Scroll, and Hydra (Berachain) sync pools |
@@ -31,14 +32,16 @@ admin, timelock, and controller Safe.
 
 ## Architecture
 
-- **Same address everywhere.** CREATE3 deploys the OFT, its implementation, the proxy admin,
+- **Same address on new chains.** CREATE3 deploys the OFT, its first implementation, the proxy admin,
   and the timelock at one address on every new chain. Only the LayerZero endpoint, libraries,
-  DVNs, controller Safe, and peer list change per chain.
+  DVNs, controller Safe, and peer list change per chain. An upgrade deploys the next implementation with
+  CREATE2, so its address depends on the code and on the chain's endpoint and blocked library.
 - **DVN policy.** Every pathway requires four DVNs (LayerZero Labs, Nethermind, Horizen, P2P) at
-  45 confirmations. `registry/policy.json` holds the policy, and `tools/dvn-policy.test.mjs`
-  enforces it.
-- **Rate limits.** On the L2 OFTs, `PairwiseRateLimiter` caps how much weETH each peer chain can
-  send and receive in a time window. The mainnet adapter has no pairwise limiter.
+  45 confirmations. Sends from Base also carry the ether.fi DVN as an optional one, on the lanes that
+  `optionalSendDvns` lists. `registry/policy.json` holds the policy, and `tools/dvn-policy.test.mjs`
+  checks the registry against it.
+- **Rate limits.** On every OFT and on the mainnet adapter, `PairwiseRateLimiter` caps how much weETH
+  each peer chain can send and receive in a time window.
 - **Governance.** Each chain has a controller Safe. Some OFTs are owned by the Safe directly
   (Base, Optimism) and others by a timelock the Safe drives (the Ethereum adapter). Either
   way, changes go through ether.fi's 3CP process.
@@ -59,7 +62,19 @@ yarn test         # policy tests in tools/, then forge test
 yarn test:policy  # policy tests only
 ```
 
-The build uses Solidity 0.8.22. Fork tests need the chain RPC URLs in `.env`.
+The build uses Solidity 0.8.22. Tests need `TARGET_CHAIN`, and fork tests read `WEETH_RPC_<chain>` or the public RPC in
+`registry/chains.json`:
+
+```bash
+TARGET_CHAIN=base forge test
+TARGET_CHAIN=base forge test --network monad --match-test monad
+```
+
+- `TARGET_CHAIN` names the registry chain that `TargetLoader.t.sol` and `OFTDeployment.t.sol` check.
+- Tests on past blocks need `WEETH_RPC_<chain>` with archive state. Forge skips them without it.
+- Monad needs the second command. The first one skips its tests.
+- `OFT_CONTROLS_UNCHECKED_LANES` lists the chains without a working RPC, for example `blast,swell`. The Ethereum
+  test in `OFTControlsUpgradeFork.t.sol` fails when it cannot read a chain that is not on the list.
 
 ## Repository layout
 
@@ -79,6 +94,10 @@ The build uses Solidity 0.8.22. Fork tests need the chain RPC URLs in `.env`.
   single registry entry.
 - [Native minting upgrade timelock](NATIVE-MINTING-UPGRADE-TIMELOCK.md): move native-minting
   upgrade authority from the controller Safe to the upgrade timelock.
+- [weETH OFT controls upgrade](OFT-CONTROLS-UPGRADE.md): what the new OFT and adapter
+  implementation adds, who can use each control, and how to roll it out.
+- [Cut one chain off](OFT-CONTROLS-UPGRADE.md#cut-one-chain-off): prepare the transactions that stop
+  every other chain from exchanging weETH with one chain.
 
 ---
 

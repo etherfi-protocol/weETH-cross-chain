@@ -31,7 +31,7 @@ contract DeployUpgradeableOFTAdapter is Script, L2Constants {
         address scriptDeployer = vm.addr(1);
         vm.startBroadcast(scriptDeployer);
 
-        address adapterImpl = address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, L1_ENDPOINT));
+        address adapterImpl = address(new EtherfiOFTAdapterUpgradeable(L1_WEETH, L1_ENDPOINT, L1_BLOCKED_LIB));
         EtherfiOFTAdapterUpgradeable adapter = EtherfiOFTAdapterUpgradeable(address(
             new TransparentUpgradeableProxy(
                 address(adapterImpl),
@@ -65,12 +65,26 @@ contract DeployUpgradeableOFTAdapter is Script, L2Constants {
         }
         IOAppOptionsType3(adapterProxy).setEnforcedOptions(enforcedOptions);
 
+        _setAggregateInboundLimit(adapter);
+
         console.log("Transfering ownership to the gnosis...");
         adapter.setDelegate(L1_CONTRACT_CONTROLLER);
         adapter.transferOwnership(L1_CONTRACT_CONTROLLER);
 
         vm.stopBroadcast();
         return adapterProxy;
+    }
+
+    /// @dev EID 0 is the limit across every source chain. The adapter releases nothing until it is set.
+    function _setAggregateInboundLimit(EtherfiOFTAdapterUpgradeable adapter) internal {
+        string memory policy = vm.readFile("registry/oft-controls.json");
+        PairwiseRateLimiter.RateLimitConfig[] memory limits = new PairwiseRateLimiter.RateLimitConfig[](1);
+        limits[0] = PairwiseRateLimiter.RateLimitConfig({
+            peerEid: 0,
+            limit: vm.parseJsonUint(policy, ".chains.ethereum.aggregateInboundLimit"),
+            window: vm.parseJsonUint(policy, ".chains.ethereum.aggregateInboundWindow")
+        });
+        adapter.setInboundRateLimits(limits);
     }
 
     function _setMainnetDVN(uint32 dstEid) public {

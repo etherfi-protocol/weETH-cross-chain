@@ -20,10 +20,17 @@ contract GnosisHelpers is Test {
             uint256 value = vm.parseJsonUint(json, string.concat(string.concat(".transactions[", Strings.toString(i)), "].value"));
             bytes memory data = vm.parseJsonBytes(json, string.concat(string.concat(".transactions[", Strings.toString(i)), "].data"));
 
-            vm.prank(sender);
+            _prankFunded(sender);
             (bool success,) = address(to).call{value: value}(data);
             require(success, "Transaction failed");
         }
+    }
+
+    /// @dev Pranks the next call. A forge 1.8.3 script charges the gas of each call to its caller on Base and OP and
+    /// reverts when the caller cannot pay, so a simulated caller needs a balance. A Safe usually holds none.
+    function _prankFunded(address from) internal {
+        if (from.balance < 1 ether) vm.deal(from, 1 ether);
+        vm.prank(from);
     }
 
     // Get the gnosis transaction header
@@ -62,13 +69,15 @@ contract GnosisHelpers is Test {
     address constant timelock = 0x9f26d4C958fD811A1F59B01B86Be7dFFc9d20761;
     bytes32 constant predecessor = 0x0000000000000000000000000000000000000000000000000000000000000000;
     bytes32 constant salt = 0x0000000000000000000000000000000000000000000000000000000000000000;
-    uint256 constant delay = 259200;
+    // 10 days on the L1 upgrade timelock above, 3 days on the L2 timelocks
+    uint256 constant L1_TIMELOCK_DELAY = 864000;
+    uint256 constant L2_TIMELOCK_DELAY = 259200;
 
     // Generates the schedule transaction for a gnosis safe
     function _getGnosisScheduleTransaction(address to, bytes memory data, bool isLasts) internal pure returns (string memory) {
 
         string memory timelockAddressHex = iToHex(abi.encodePacked(address(timelock)));
-        string memory scheduleTransactionData = iToHex(abi.encodeWithSignature("schedule(address,uint256,bytes,bytes32,bytes32,uint256)", to, 0, data, predecessor, salt, delay));
+        string memory scheduleTransactionData = iToHex(abi.encodeWithSignature("schedule(address,uint256,bytes,bytes32,bytes32,uint256)", to, 0, data, predecessor, salt, L1_TIMELOCK_DELAY));
 
         return _getGnosisTransaction(timelockAddressHex, scheduleTransactionData, isLasts);
     }
@@ -83,7 +92,7 @@ contract GnosisHelpers is Test {
 
     function _getGnosisScheduleTransaction(address timelockAddr, address to, bytes memory data, bool isLast) internal pure returns (string memory) {
         string memory timelockAddressHex = iToHex(abi.encodePacked(timelockAddr));
-        string memory scheduleData = iToHex(abi.encodeWithSignature("schedule(address,uint256,bytes,bytes32,bytes32,uint256)", to, 0, data, predecessor, salt, delay));
+        string memory scheduleData = iToHex(abi.encodeWithSignature("schedule(address,uint256,bytes,bytes32,bytes32,uint256)", to, 0, data, predecessor, salt, L2_TIMELOCK_DELAY));
         return _getGnosisTransaction(timelockAddressHex, scheduleData, isLast);
     }
 

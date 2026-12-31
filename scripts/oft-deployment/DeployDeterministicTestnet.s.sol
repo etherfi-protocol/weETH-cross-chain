@@ -45,6 +45,8 @@ contract DeployDeterministicTestnet is Script {
 
     address private constant OP_SEPOLIA_ENDPOINT =
         0x6EDCE65403992e310A62460808c4b910D972f10f;
+    address private constant OP_SEPOLIA_BLOCKED_LIB =
+        0x0C77d8d771aB35E2E184E7cE127f19CEd31FF8C0;
 
     // Canonical cross-chain addresses (same on every chain due to CREATE3)
     address private constant CANON_IMPL    = 0x08DB0DB9b5F2dcbBFDc26FF411FB2026e81DA748;
@@ -71,11 +73,11 @@ contract DeployDeterministicTestnet is Script {
         // ------------------------------------------------------------------
         // 1. Deploy OFT Implementation
         //    Mirrors: abi.encodePacked(type(EtherfiOFTUpgradeable).creationCode,
-        //                              abi.encode(DEPLOYMENT_LZ_ENDPOINT))
+        //                              abi.encode(DEPLOYMENT_LZ_ENDPOINT, DEPLOYMENT_BLOCKED_LIB))
         // ------------------------------------------------------------------
         bytes memory implCreationCode = abi.encodePacked(
             type(EtherfiOFTUpgradeable).creationCode,
-            abi.encode(OP_SEPOLIA_ENDPOINT)
+            abi.encode(OP_SEPOLIA_ENDPOINT, OP_SEPOLIA_BLOCKED_LIB)
         );
 
         address impl = CREATE3.deployCreate3(

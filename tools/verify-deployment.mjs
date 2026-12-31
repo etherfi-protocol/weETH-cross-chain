@@ -13,6 +13,8 @@
 //     [--rpc <url>] [--peer-rpc ethereum=<url> --peer-rpc base=<url> --peer-rpc op=<url>]
 //     [--out <path.md>]
 //
+// Exits 1 when any check fails. A ⚠️ row was not checked and needs a person.
+//
 // RPC resolution per chain: --rpc / --peer-rpc <key>=<url>  >  .env <KEY>_MAINNET_RPC_URL
 //   >  built-in public fallback (eth/base/op only). The report is a point-in-time
 //   snapshot; the generated-at timestamp makes staleness visible.
@@ -21,10 +23,13 @@ import {readFileSync, writeFileSync, mkdirSync, existsSync} from "node:fs";
 import {dirname, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {execFileSync} from "node:child_process";
+import {deliveryGas, enforcedOptions} from "./delivery-gas.mjs";
+import {NO_OPTIONAL_DVNS, optionalSendDvns, ulnTuple} from "./dvn-policy.mjs";
+import {
+  TOPICS, currentRoleHolders, currentPeers, expectedPeers, firstBlockWithCode, scanLogs, unexpectedPeers,
+} from "./event-history.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const ENFORCED_OPTS = "0x00030100110100000000000000000000000000029810"; // 170k lzReceive, type-3
-const ULN_CONFIRMATIONS = "45";
 // EIP-1967 slots (TransparentUpgradeableProxy)
 const IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
@@ -94,8 +99,8 @@ const hasCode = (addr, rpc) => {
 const eqAddr = (a, b) => a !== null && b !== null && a.toLowerCase() === b.toLowerCase();
 const bytes32Addr = (addr) => "0x" + "0".repeat(24) + addr.replace(/^0x/, "").toLowerCase();
 const slotAddr = (val) => (val === null ? null : "0x" + val.replace(/^0x/, "").slice(24).toLowerCase());
-const ulnExpected = (dvns) =>
-  cast(["abi-encode", "f((uint64,uint8,uint8,uint8,address[],address[]))", `(${ULN_CONFIRMATIONS},4,0,0,[${dvns.join(",")}],[])`]);
+const ulnExpected = (policy, dvns, optional) =>
+  cast(["abi-encode", "f((uint64,uint8,uint8,uint8,address[],address[]))", ulnTuple(policy, dvns, optional)]);
 
 // A check row: {name, expected, actual, ok, cmd}. ok: true|false|null (null = could not read).
 const row = (name, expected, actual, ok, cmd) => ({name, expected, actual, ok, cmd});
@@ -142,7 +147,6 @@ function checkDeployment(c, rpc, policy) {
     // canonical CREATE3 address match (new L2 deploys only; L1 adapter predates the scheme)
     const m = (label, addr, want) => row(`${label} == canonical`, want, addr, eqAddr(addr, want), "# registry/chains.json vs policy.json canonical");
     rows.push(m("OFT", c.OFT, canon.oft));
-    rows.push(m("OFT impl", c.OFT_IMPL, canon.oftImpl));
     rows.push(m("ProxyAdmin", c.PROXY_ADMIN, canon.proxyAdmin));
     rows.push(m("Timelock", c.TIMELOCK, canon.timelock));
   }
@@ -181,28 +185,78 @@ function checkAuthority(c, rpc) {
   return {title: "2. Ownership & authority (all config rights → timelock)", rows: r};
 }
 
+// The range the RPC accepted last, so later scans skip the halving.
+let logRange = Infinity;
+
+// Every log `address` emitted since its deployment, optionally for one `topic0`, or null when the RPC cannot serve
+// the full history.
+function contractLogs(address, topic0, rpc) {
+  const fetchLogs = (lo, hi) => {
+    try {
+      const logs = JSON.parse(cast(["logs", "--json", "--address", address, "--from-block", String(lo),
+        "--to-block", String(hi), ...(topic0 ? [topic0] : []), "--rpc-url", rpc]));
+      logRange = hi - lo + 1;
+      return logs;
+    } catch {
+      return null;
+    }
+  };
+  try {
+    const latest = Number(cast(["block-number", "--rpc-url", rpc]));
+    const codeAt = (b) => cast(["code", address, "--block", String(b), "--rpc-url", rpc]).length > 2;
+    return scanLogs(fetchLogs, firstBlockWithCode(codeAt, latest), latest, {firstRange: logRange});
+  } catch {
+    return null;
+  }
+}
+
+// EtherFiTimelock cannot list its role holders, so any holder outside the expected set shows up only in its events.
+function checkRoleHistory(c, rpc, policy) {
+  const safe = c.CONTROLLER_SAFE.toLowerCase();
+  const guardians = policy.timelock.guardianCancellers.map((a) => a.toLowerCase());
+  const expected = {
+    DEFAULT_ADMIN: {id: "0x" + "0".repeat(64), must: [c.TIMELOCK.toLowerCase()], may: []},
+    PROPOSER: {id: ROLES.PROPOSER, must: [safe], may: []},
+    EXECUTOR: {id: ROLES.EXECUTOR, must: [safe], may: []},
+    CANCELLER: {id: ROLES.CANCELLER, must: [safe], may: guardians},
+  };
+  const logs = contractLogs(c.TIMELOCK, null, rpc);
+  const holders = logs && currentRoleHolders(logs);
+  const cmd = `cast logs --address ${c.TIMELOCK} --from-block <deploy block> --rpc-url $RPC  # RoleGranted minus RoleRevoked`;
+  const rows = Object.entries(expected).map(([name, {id, must, may}]) => {
+    const got = holders ? [...(holders.get(id) || [])] : null;
+    const ok = got ? must.every((a) => got.includes(a)) && got.every((a) => must.includes(a) || may.includes(a)) : null;
+    return row(`${name}_ROLE holders (from events)`, must.join(", "), got ? got.join(", ") || "none" : "history unavailable", ok, cmd);
+  });
+  const known = new Set(Object.values(expected).map((e) => e.id));
+  const others = holders ? [...holders].filter(([id, set]) => !known.has(id) && set.size > 0).map(([id]) => id) : null;
+  rows.push(row("no other role is held", "none", others ? others.join(", ") || "none" : "history unavailable",
+    others ? others.length === 0 : null, cmd));
+  return rows;
+}
+
+// Peers have no list getter either. Every live peer must be the registry's OFT for its EID.
+function checkPeerHistory(c, reg, rpc) {
+  const logs = contractLogs(c.OFT, TOPICS.peerSet, rpc);
+  const extra = logs ? unexpectedPeers(currentPeers(logs), expectedPeers(c, reg)) : null;
+  return row("no peer outside the registry", "none", extra ? extra.join(", ") || "none" : "history unavailable",
+    extra ? extra.length === 0 : null,
+    `cast logs --address ${c.OFT} --from-block <deploy block> ${TOPICS.peerSet} --rpc-url $RPC`);
+}
+
 function checkTimelock(c, rpc, policy) {
   const r = [];
   const safe = c.CONTROLLER_SAFE;
   const delay = word(call(c.TIMELOCK, "getMinDelay()(uint256)", rpc));
-  r.push(row("timelock minDelay", "≥ 172800 (48h) [L1] / per-chain", delay, delay !== null ? null : null,
+  const wantDelay = String(Number(c.CHAIN_ID) === 1 ? policy.timelock.l1MinDelaySeconds : policy.timelock.minDelaySeconds);
+  r.push(row("timelock minDelay", wantDelay, delay, delay === null ? null : delay === wantDelay,
     `cast call ${c.TIMELOCK} 'getMinDelay()(uint256)' --rpc-url $RPC`));
   for (const [name, id] of Object.entries(ROLES)) {
     const has = word(call(c.TIMELOCK, "hasRole(bytes32,address)(bool)", rpc, id, safe));
     r.push(row(`Safe holds ${name}_ROLE`, "true", has, has === "true" ? true : has === "false" ? false : null,
       `cast call ${c.TIMELOCK} 'hasRole(bytes32,address)(bool)' ${id} ${safe} --rpc-url $RPC`));
   }
-  // Backdoor spot-check: the deployer EOA must hold NONE of the timelock roles. (EtherFiTimelock
-  // is plain AccessControl, not Enumerable — `getRoleMember` reverts — so detecting *unknown*
-  // extra holders needs a RoleGranted event scan in the drift monitor; this catches the most
-  // likely leftover: the deployer never renounced.)
-  const deployer = policy.canonical.deployer;
-  let held = false;
-  for (const id of Object.values(ROLES)) if (word(call(c.TIMELOCK, "hasRole(bytes32,address)(bool)", rpc, id, deployer)) === "true") held = true;
-  r.push(row("deployer EOA holds NO timelock role", "false (no backdoor)", held ? "HOLDS A ROLE" : "none", held ? false : true,
-    `cast call ${c.TIMELOCK} 'hasRole(bytes32,address)(bool)' <PROPOSER|EXECUTOR|CANCELLER> ${deployer} --rpc-url $RPC`));
-  r.push(row("full extra-holder audit (RoleGranted scan)", "no unexpected grants", "scan off-chain", null,
-    `# timelock is non-enumerable — scan RoleGranted/RoleRevoked logs in the drift monitor`));
+  r.push(...checkRoleHistory(c, rpc, policy));
   return {title: "3. Timelock roles (controller Safe = proposer/executor/canceller)", rows: r};
 }
 
@@ -224,7 +278,8 @@ function checkSafe(c, rpc, policy) {
 }
 
 // One pathway: OApp on `oappChain` must accept `peerEid` (peer OFT = expectedPeer).
-function checkPathway(oappC, rpc, peerEid, expectedPeer, limit, window, dvns, sendLib, recvLib) {
+function checkPathway(oappC, rpc, peerEid, expectedPeer, limit, window, {policy, options, optionalSend}) {
+  const {LZ_DVN: dvns, SEND_302: sendLib, RECEIVE_302: recvLib} = oappC;
   const oapp = oappC.OFT;
   const ep = oappC.L2_ENDPOINT;
   const cid = Number(oappC.CHAIN_ID);
@@ -234,7 +289,7 @@ function checkPathway(oappC, rpc, peerEid, expectedPeer, limit, window, dvns, se
     `cast call ${oapp} 'peers(uint32)(bytes32)' ${peerEid} --rpc-url $RPC`));
   for (const t of [1, 2]) {
     const eo = word(call(oapp, "enforcedOptions(uint32,uint16)(bytes)", rpc, String(peerEid), String(t)));
-    r.push(row(`enforcedOptions(${peerEid}, msgType ${t})`, ENFORCED_OPTS, eo, eo && eo.toLowerCase() === ENFORCED_OPTS ? true : eo !== null ? false : null,
+    r.push(row(`enforcedOptions(${peerEid}, msgType ${t})`, options, eo, eo && eo.toLowerCase() === options ? true : eo !== null ? false : null,
       `cast call ${oapp} 'enforcedOptions(uint32,uint16)(bytes)' ${peerEid} ${t} --rpc-url $RPC`));
   }
   if (cid !== 1 && limit !== undefined) {
@@ -250,10 +305,10 @@ function checkPathway(oappC, rpc, peerEid, expectedPeer, limit, window, dvns, se
         `cast call ${oapp} '${dir}RateLimits(uint32)(uint256,uint256,uint256,uint256)' ${peerEid} --rpc-url $RPC`));
     }
   }
-  const expUln = ulnExpected(dvns).toLowerCase();
-  for (const [name, lib] of [["SEND", sendLib], ["RECEIVE", recvLib]]) {
+  for (const [name, lib, optional] of [["SEND", sendLib, optionalSend], ["RECEIVE", recvLib, NO_OPTIONAL_DVNS]]) {
+    const expUln = ulnExpected(policy, dvns, optional).toLowerCase();
     const got = word(call(ep, "getConfig(address,address,uint32,uint32)(bytes)", rpc, oapp, lib, String(peerEid), "2"));
-    r.push(row(`${name} ULN config (4-of-4 DVN @ ${ULN_CONFIRMATIONS})`, "4 req DVNs, 0 optional", got ? short(got) : null,
+    r.push(row(`${name} ULN config (4-of-4 DVN @ ${policy.confirmations})`, `4 req DVNs, ${optional.count} optional`, got ? short(got) : null,
       got ? got.toLowerCase() === expUln : null,
       `cast call ${ep} 'getConfig(address,address,uint32,uint32)(bytes)' ${oapp} ${lib} ${peerEid} 2 --rpc-url $RPC`));
   }
@@ -304,11 +359,14 @@ function main() {
   ];
   // Target-side pathways
   const eids = c.peerEids || [];
-  const targetRows = [];
+  const pathwayPolicy = (sourceKey, eid) => ({
+    policy, options: enforcedOptions(deliveryGas(reg, policy, eid)), optionalSend: optionalSendDvns(policy, sourceKey, eid),
+  });
+  const targetRows = [{sub: "all peers", rows: [checkPeerHistory(c, reg, rpc)]}];
   for (let i = 0; i < eids.length; i++) {
     const peerKey = eidToKey(reg, eids[i]);
     targetRows.push({sub: `→ peer ${peerKey || eids[i]} (EID ${eids[i]})`,
-      rows: checkPathway(c, rpc, eids[i], c.peerOfts[i], c.peerLimits[i], c.peerWindows[i], c.LZ_DVN, c.SEND_302, c.RECEIVE_302)});
+      rows: checkPathway(c, rpc, eids[i], c.peerOfts[i], c.peerLimits[i], c.peerWindows[i], pathwayPolicy(args.chain, eids[i]))});
   }
 
   // Peer-side acceptance (each existing peer accepts the new chain's EID)
@@ -325,7 +383,7 @@ function main() {
     }
     const limit = Number(pc.CHAIN_ID) === 1 ? undefined : c.peerLimits[i];
     peerSections.push({title: `peer ${peerKey} (EID ${c.L2_EID} = ${args.chain})`,
-      rows: checkPathway(pc, prpc, c.L2_EID, c.OFT, limit, c.peerWindows[i], pc.LZ_DVN, pc.SEND_302, pc.RECEIVE_302),
+      rows: checkPathway(pc, prpc, c.L2_EID, c.OFT, limit, c.peerWindows[i], pathwayPolicy(peerKey, c.L2_EID)),
       rpc: `<${peerKey.toUpperCase()}_MAINNET_RPC_URL>`, chainId: Number(pc.CHAIN_ID), safe: pc.CONTROLLER_SAFE});
   }
 
@@ -341,8 +399,9 @@ function main() {
     `> Re-run any check with the \`cast\` command in its section. ✅ pass · ❌ mismatch · ⚠️ read manually / informational.`, "");
   out.push(`**Result: ${pass} ✅ · ${fail} ❌ · ${manual} ⚠️** across ${allRows.length} checks.`, "");
   out.push("> Checks gated on a not-yet-executed proposal read as ❌ until it lands — the reverse-peer wiring",
-    "> on each peer (3CP) and the controller Safe 2-of-5 → 4-of-7 migration (3CP). Here ❌ means **pending**;",
-    "> re-run after the proposal executes and it should flip to ✅.", "");
+    "> on each peer (3CP), the controller Safe 2-of-5 → 4-of-7 migration (3CP), and the higher gas toward Ethereum",
+    "> and Monad (this chain's OFT controls batch). Only those three may be pending;",
+    "> any other ❌ is a finding. Re-run after the proposals execute.", "");
   out.push("## Addresses", "", "| Contract | Address |", "|---|---|");
   out.push(`| OFT (proxy) | ${explorerLink(cid, c.OFT)} |`);
   out.push(`| OFT impl | ${explorerLink(cid, c.OFT_IMPL)} |`);
@@ -368,6 +427,10 @@ function main() {
   writeFileSync(outPath, out.join("\n") + "\n");
   console.log(`wrote ${outPath}`);
   console.log(`  ${pass} pass / ${fail} fail / ${manual} manual across ${allRows.length} checks`);
+  if (fail > 0) {
+    console.error("FAILED: fix or explain every ❌ row before another chain peers with this one");
+    process.exitCode = 1;
+  }
 }
 
 main();

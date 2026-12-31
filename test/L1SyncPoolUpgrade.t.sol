@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.13;
 
-import "forge-std/Test.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 import "../contracts/native-minting/EtherfiL1SyncPoolETH.sol";
 
 // Minimal OZ v5 ProxyAdmin surface (on-chain admin exposes upgradeAndCall, not upgrade).
@@ -23,8 +23,8 @@ interface ITimelock {
 // by the L1 controller Safe), and assert storage + access control are intact.
 //
 // Run: forge test --match-path test/L1SyncPoolUpgrade.t.sol -vvv
-//   (override the fork RPC with L1_FORK_RPC=<url> if the default is rate-limited)
-contract L1SyncPoolUpgradeTest is Test {
+//   (set WEETH_RPC_ethereum=<url> if the registry RPC is rate-limited)
+contract L1SyncPoolUpgradeTest is ChainFork {
     address constant SYNC_POOL = 0xD789870beA40D056A4d26055d0bEFcC8755DA146;
     address constant PROXY_ADMIN = 0xDBf6bE120D4dc72f01534673a1223182D9F6261D;
     address constant LZ_ENDPOINT = 0x1a44076050125825900e736c501f859c50fE728c;
@@ -45,7 +45,7 @@ contract L1SyncPoolUpgradeTest is Test {
     EtherfiL1SyncPoolETH pool = EtherfiL1SyncPoolETH(SYNC_POOL);
 
     function setUp() public {
-        vm.createSelectFork(vm.envOr("L1_FORK_RPC", string("https://ethereum-rpc.publicnode.com")));
+        _fork("ethereum");
     }
 
     function _impl() internal view returns (address) {

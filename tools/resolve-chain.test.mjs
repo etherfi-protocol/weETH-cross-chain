@@ -99,6 +99,7 @@ test("buildEntry maps Robinhood v2 deployment", () => {
   const e = buildEntry(fixture.robinhood, policy);
   assert.strictEqual(e.L2_EID, 30416);
   assert.equal(e.L2_ENDPOINT.toLowerCase(), "0x6f475642a6e85809b1c36fa62763669b1b48dd5b");
+  assert.equal(e.BLOCKED_LIB.toLowerCase(), "0xc1ce56b2099ca68720592583c7984cab4b6d7e7a");
   assert.equal(e.LZ_DVN.length, 4);
   assert.equal(e.WINDOW, 14400);
 });
