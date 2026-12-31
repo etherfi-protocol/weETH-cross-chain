@@ -61,7 +61,19 @@ yarn test         # policy tests in tools/, then forge test
 yarn test:policy  # policy tests only
 ```
 
-The build uses Solidity 0.8.22. Fork tests need the chain RPC URLs in `.env`.
+The build uses Solidity 0.8.22. Tests need `TARGET_CHAIN`, and fork tests read `WEETH_RPC_<chain>` or the public RPC in
+`registry/chains.json`:
+
+```bash
+TARGET_CHAIN=base forge test
+TARGET_CHAIN=base forge test --network monad --match-test monad
+```
+
+- `TARGET_CHAIN` names the registry chain that `TargetLoader.t.sol` and `OFTDeployment.t.sol` check.
+- Tests on past blocks need `WEETH_RPC_<chain>` with archive state. Forge skips them without it.
+- Monad needs the second command. The first one skips its tests.
+- `OFT_CONTROLS_UNCHECKED_LANES` lists the chains without a working RPC, for example `blast,swell`. The Ethereum
+  test in `OFTControlsUpgradeFork.t.sol` fails when it cannot read a chain that is not on the list.
 
 ## Repository layout
 
