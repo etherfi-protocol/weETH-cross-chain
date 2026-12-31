@@ -38,6 +38,25 @@ contract L2Harness is DeployConfigureL2OPStack, InkTarget {
     function ink() external view returns (ConfigPerL2 memory) {
         return INK;
     }
+
+    function requireExpectedSyncPool() external {
+        _requireExpectedSyncPool(INK);
+    }
+}
+
+/// @dev Builds the minter grant for a chain whose sync pool is live.
+contract GrantHarness is DeployConfigureL2OPStack {
+    function op() external view returns (ConfigPerL2 memory) {
+        return OP;
+    }
+
+    function timelockSafe() external view returns (address) {
+        return _timelockSafe(OP);
+    }
+
+    function writeBatches() external view returns (string memory scheduleTxs, string memory executeTxs) {
+        return getGrantMinterTransactions(OP, _timelockSafe(OP));
+    }
 }
 
 contract L1Harness is DeployConfigureL1OPStack, InkTarget {
@@ -55,7 +74,7 @@ contract L1Harness is DeployConfigureL1OPStack, InkTarget {
 
 /**
  * @dev Runs the deployment scripts for a chain that has no native minting yet and checks who controls the result.
- * Needs INK_FORK_RPC and L1_FORK_RPC. A test is skipped when its RPC is not set.
+ * Needs INK_FORK_RPC, OP_FORK_RPC and L1_FORK_RPC. A test is skipped when its RPC is not set.
  */
 contract NativeMintingDeployTest is Test {
     address constant L1_TIMELOCK = 0x9f26d4C958fD811A1F59B01B86Be7dFFc9d20761;
@@ -77,16 +96,8 @@ contract NativeMintingDeployTest is Test {
         _fork("INK_FORK_RPC");
         vm.deal(DEPLOYER, 1 ether);
 
-        L2Harness script = new L2Harness();
-        // The Ink weETH/eETH feed has not updated since June 2026, so the provider rejects its live answer.
-        vm.mockCall(
-            script.ink().L2_PRICE_ORACLE,
-            abi.encodeWithSignature("latestRoundData()"),
-            abi.encode(uint80(1), int256(1.11e8), block.timestamp, block.timestamp, uint80(1))
-        );
-        script.run();
-        _removeOutput("test-ink_L2_GrantMinter_Schedule.json");
-        _removeOutput("test-ink_L2_GrantMinter_Execute.json");
+        L2Harness script = _inkScript();
+        _run(script);
         ConfigPerL2 memory c = script.ink();
 
         _assertControlledBy(c.L2_SYNC_POOL, L2_TIMELOCK);
@@ -102,6 +113,42 @@ contract NativeMintingDeployTest is Test {
         ILayerZeroEndpointV2 endpoint = ILayerZeroEndpointV2(c.L2_ENDPOINT);
         assertFalse(endpoint.isDefaultSendLibrary(c.L2_SYNC_POOL, L1_EID), "send library not pinned");
         _assertFourDvns(endpoint.getConfig(c.L2_SYNC_POOL, c.SEND_302, L1_EID, ULN_CONFIG), c.LZ_DVN);
+    }
+
+    /// @dev A second run finds the pool at its address. It may only write a grant for the pool this repo builds.
+    function test_a_sync_pool_with_other_code_gets_no_minter_grant() public {
+        _fork("INK_FORK_RPC");
+        vm.deal(DEPLOYER, 1 ether);
+        L2Harness script = _inkScript();
+        _run(script);
+        script.requireExpectedSyncPool();
+
+        bytes32 implementationSlot = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+        address pool = script.ink().L2_SYNC_POOL;
+        address implementation = address(uint160(uint256(vm.load(pool, implementationSlot))));
+        vm.etch(implementation, abi.encodePacked(implementation.code, hex"00"));
+        vm.expectRevert("existing sync pool code differs from the local build");
+        script.run();
+    }
+
+    /// @dev L2Constants names an earlier Safe for OP. The batches must come from the one the timelock accepts.
+    function test_op_grant_comes_from_the_safe_that_controls_the_timelock() public {
+        _fork("OP_FORK_RPC");
+        GrantHarness script = new GrantHarness();
+        address safe = script.timelockSafe();
+        assertEq(safe, 0x7a00657a45420044bc526B90Ad667aFfaee0A868, "Safe");
+        assertTrue(safe != script.op().L2_CONTRACT_CONTROLLER_SAFE, "the constant already names this Safe");
+
+        (string memory scheduleTxs, string memory executeTxs) = script.writeBatches();
+        assertEq(vm.parseJsonAddress(scheduleTxs, ".safeAddress"), safe, "schedule Safe");
+        assertEq(vm.parseJsonAddress(executeTxs, ".safeAddress"), safe, "execute Safe");
+        vm.prank(safe);
+        (bool ok,) = L2_TIMELOCK.call(vm.parseJsonBytes(scheduleTxs, ".transactions[0].data"));
+        assertTrue(ok, "schedule");
+        vm.warp(block.timestamp + 3 days);
+        vm.prank(safe);
+        (ok,) = L2_TIMELOCK.call(vm.parseJsonBytes(executeTxs, ".transactions[0].data"));
+        assertTrue(ok, "execute");
     }
 
     function test_l1_contracts_belong_to_the_timelock() public {
@@ -136,6 +183,22 @@ contract NativeMintingDeployTest is Test {
                 0xa59BA433ac34D2927232918Ef5B2eaAfcF130BA5
             ]
         );
+    }
+
+    function _inkScript() internal returns (L2Harness script) {
+        script = new L2Harness();
+        // The Ink weETH/eETH feed has not updated since June 2026, so the provider rejects its live answer.
+        vm.mockCall(
+            script.ink().L2_PRICE_ORACLE,
+            abi.encodeWithSignature("latestRoundData()"),
+            abi.encode(uint80(1), int256(1.11e8), block.timestamp, block.timestamp, uint80(1))
+        );
+    }
+
+    function _run(L2Harness script) internal {
+        script.run();
+        _removeOutput("test-ink_L2_GrantMinter_Schedule.json");
+        _removeOutput("test-ink_L2_GrantMinter_Execute.json");
     }
 
     function _fork(string memory rpcEnv) private {

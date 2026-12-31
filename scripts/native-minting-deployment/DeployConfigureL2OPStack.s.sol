@@ -9,6 +9,7 @@ import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpoin
 import "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/interfaces/IOAppOptionsType3.sol";
 import { OptionsBuilder } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oapp/libs/OptionsBuilder.sol";
 import "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLibManager.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import "../../contracts/native-minting/EtherfiL2ExchangeRateProvider.sol";
 import "../../contracts/native-minting/l2-syncpools/L2OPStackSyncPoolETHUpgradeable.sol";
 import "../../contracts/native-minting/BucketRateLimiter.sol";
@@ -19,12 +20,17 @@ import "../../utils/L2Constants.sol";
 import "../../utils/LayerZeroHelpers.sol";
 import "../../utils/GnosisHelpers.sol";
 import "../../interfaces/ICreate3Deployer.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
 
 // forge script scripts/native-minting-deployment/DeployConfigureL2OPStack.s.sol:DeployConfigureL2OPStack --evm-version "shanghai" --via-ir
 contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
     using OptionsBuilder for bytes;
 
     uint256 public constant MIN_SYNC_AMOUNT = 0.01 ether;
+
+    bytes32 private constant ADMIN_SLOT = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
+    bytes32 private constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
     ICreate3Deployer private CREATE3 = ICreate3Deployer(L2_CREATE3_DEPLOYER);
 
@@ -66,7 +72,9 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
         provider.setRateParameters(Constants.ETH_ADDRESS, config.L2_PRICE_ORACLE, 0, L2_PRICE_ORACLE_HEART_BEAT);
         // No default: the bounds must sit close to the live rate, so the operator passes them per deployment.
         provider.setRateBounds(
-            Constants.ETH_ADDRESS, uint128(vm.envUint("MIN_RATE")), uint128(vm.envUint("MAX_RATE"))
+            Constants.ETH_ADDRESS,
+            SafeCast.toUint128(vm.envUint("MIN_RATE")),
+            SafeCast.toUint128(vm.envUint("MAX_RATE"))
         );
         provider.transferOwnership(L2_TIMELOCK);
 
@@ -170,18 +178,52 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
     }
 
     /// @dev The OFT is owned by the timelock, so the Safe schedules the grant and executes it after the delay.
-    function getGrantMinterTransactions(ConfigPerL2 storage config)
+    function getGrantMinterTransactions(ConfigPerL2 storage config, address safe)
         internal
         view
         returns (string memory scheduleTxs, string memory executeTxs)
     {
         bytes memory grantMinterData = _grantMinterCalldata(config);
-        string memory header = _getGnosisHeader(config.CHAIN_ID, config.L2_CONTRACT_CONTROLLER_SAFE);
+        string memory header = _getGnosisHeader(config.CHAIN_ID, safe);
 
         scheduleTxs =
             string.concat(header, _getGnosisScheduleTransaction(L2_TIMELOCK, config.L2_OFT, grantMinterData, true));
         executeTxs =
             string.concat(header, _getGnosisExecuteTransaction(L2_TIMELOCK, config.L2_OFT, grantMinterData, true));
+    }
+
+    /// @dev The Safe that can both schedule and execute on the live timelock. L2Constants still names the earlier
+    /// Safe on some chains, so the roles decide.
+    function _timelockSafe(ConfigPerL2 storage config) internal view returns (address) {
+        address[2] memory candidates = [DEPLOYMENT_CONTRACT_CONTROLLER, config.L2_CONTRACT_CONTROLLER_SAFE];
+        IAccessControl timelock = IAccessControl(L2_TIMELOCK);
+        for (uint256 i = 0; i < candidates.length; i++) {
+            bool proposer = timelock.hasRole(keccak256("PROPOSER_ROLE"), candidates[i]);
+            if (proposer && timelock.hasRole(keccak256("EXECUTOR_ROLE"), candidates[i])) return candidates[i];
+        }
+        revert("no known Safe is both proposer and executor on the timelock");
+    }
+
+    /// @dev Checks a sync pool that is already at its address before a batch gives it the minter role.
+    function _requireExpectedSyncPool(ConfigPerL2 storage config) internal {
+        address pool = config.L2_SYNC_POOL;
+        address implementation = address(uint160(uint256(vm.load(pool, IMPLEMENTATION_SLOT))));
+        require(
+            implementation.codehash == address(new L2OPStackSyncPoolETHUpgradeable(config.L2_ENDPOINT)).codehash,
+            "existing sync pool code differs from the local build"
+        );
+        address proxyAdmin = address(uint160(uint256(vm.load(pool, ADMIN_SLOT))));
+        require(ProxyAdmin(proxyAdmin).owner() == L2_TIMELOCK, "existing sync pool ProxyAdmin is not the timelock's");
+
+        L2OPStackSyncPoolETHUpgradeable syncPool = L2OPStackSyncPoolETHUpgradeable(payable(pool));
+        require(syncPool.owner() == L2_TIMELOCK, "existing sync pool is not owned by the timelock");
+        require(syncPool.peers(L1_EID) == LayerZeroHelpers._toBytes32(L1_SYNC_POOL), "existing sync pool has another peer");
+        require(
+            syncPool.getL2ExchangeRateProvider() == config.L2_EXCHANGE_RATE_PROVIDER
+                && syncPool.getRateLimiter() == config.L2_SYNC_POOL_RATE_LIMITER
+                && syncPool.getTokenOut() == config.L2_OFT,
+            "existing sync pool is wired to other contracts"
+        );
     }
 
     /// @dev Older OFTs use OpenZeppelin AccessControl; newer ones use Solady EnumerableRoles, where MINTER_ROLE is 1.
@@ -235,21 +277,24 @@ contract DeployConfigureL2OPStack is Script, L2Constants, GnosisHelpers {
             deploySyncPool(config, provider, limiter);
             vm.stopBroadcast();
         }
+        _requireExpectedSyncPool(config);
+        address safe = _timelockSafe(config);
+        console.log("Timelock Safe:", safe);
 
         vm.createDir("./output", true);
 
         string memory schedulePath = string.concat("./output/", config.NAME, "_L2_GrantMinter_Schedule.json");
         string memory executePath = string.concat("./output/", config.NAME, "_L2_GrantMinter_Execute.json");
 
-        (string memory scheduleTxs, string memory executeTxs) = getGrantMinterTransactions(config);
+        (string memory scheduleTxs, string memory executeTxs) = getGrantMinterTransactions(config, safe);
         vm.writeJson(scheduleTxs, schedulePath);
         vm.writeJson(executeTxs, executePath);
 
         console.log("Simulating gnosis transaction bundles...");
-        executeGnosisTransactionBundle(schedulePath, config.L2_CONTRACT_CONTROLLER_SAFE);
+        executeGnosisTransactionBundle(schedulePath, safe);
         uint256 scheduledAt = block.timestamp;
         vm.warp(scheduledAt + L2_TIMELOCK_DELAY);
-        executeGnosisTransactionBundle(executePath, config.L2_CONTRACT_CONTROLLER_SAFE);
+        executeGnosisTransactionBundle(executePath, safe);
         // Go back in time so the forked price feed is still fresh for the deposit below.
         vm.warp(scheduledAt);
         console.log("All transaction bundles simulated successfully");

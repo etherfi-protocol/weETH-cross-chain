@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.20;
 
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import "forge-std/console.sol";
 import "forge-std/Script.sol";
 
@@ -53,7 +54,7 @@ contract L2NativeMintingScript is Script, L2Constants, GnosisHelpers {
         
         EtherfiL2ExchangeRateProvider provider = EtherfiL2ExchangeRateProvider(proxy);
         provider.setRateParameters(HYDRA_WETH, BERA.L2_PRICE_ORACLE, 0, L2_PRICE_ORACLE_HEART_BEAT);
-        provider.setRateBounds(HYDRA_WETH, uint128(vm.envUint("MIN_RATE")), uint128(vm.envUint("MAX_RATE")));
+        provider.setRateBounds(HYDRA_WETH, SafeCast.toUint128(vm.envUint("MIN_RATE")), SafeCast.toUint128(vm.envUint("MAX_RATE")));
         provider.transferOwnership(BERA.L2_CONTRACT_CONTROLLER_SAFE);
 
         return proxy;
