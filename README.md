@@ -32,14 +32,15 @@ admin, timelock, and controller Safe.
 
 ## Architecture
 
-- **Same address everywhere.** CREATE3 deploys the OFT, its implementation, the proxy admin,
+- **Same address on new chains.** CREATE3 deploys the OFT, its first implementation, the proxy admin,
   and the timelock at one address on every new chain. Only the LayerZero endpoint, libraries,
-  DVNs, controller Safe, and peer list change per chain.
+  DVNs, controller Safe, and peer list change per chain. An upgrade deploys the next implementation with
+  CREATE2, so its address depends on the code and on the chain's endpoint and blocked library.
 - **DVN policy.** Every pathway requires four DVNs (LayerZero Labs, Nethermind, Horizen, P2P) at
   45 confirmations. `registry/policy.json` holds the policy, and `tools/dvn-policy.test.mjs`
   enforces it.
-- **Rate limits.** On the L2 OFTs, `PairwiseRateLimiter` caps how much weETH each peer chain can
-  send and receive in a time window. The mainnet adapter has no pairwise limiter.
+- **Rate limits.** On every OFT and on the mainnet adapter, `PairwiseRateLimiter` caps how much weETH
+  each peer chain can send and receive in a time window.
 - **Governance.** Each chain has a controller Safe. Some OFTs are owned by the Safe directly
   (Base, Optimism) and others by a timelock the Safe drives (the Ethereum adapter). Either
   way, changes go through ether.fi's 3CP process.
@@ -82,6 +83,8 @@ The build uses Solidity 0.8.22. Fork tests need the chain RPC URLs in `.env`.
   upgrade authority from the controller Safe to the upgrade timelock.
 - [weETH OFT controls upgrade](OFT-CONTROLS-UPGRADE.md): what the new OFT and adapter
   implementation adds, who can use each control, and how to roll it out.
+- [Cut one chain off](OFT-CONTROLS-UPGRADE.md#cut-one-chain-off): prepare the transactions that stop
+  every other chain from exchanging weETH with one chain.
 
 ---
 

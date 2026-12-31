@@ -79,6 +79,7 @@ Simulates the full lifecycle against a fork of the new chain: CREATE3 deploy of
 impl/proxy/timelock (with the `require(deployed == canonical)` and CreateX
 `extcodesize` asserts), `setPeer`, `setConfig` (4-of-4 DVNs @ 45 confirmations
 on both send and receive libs), enforced options, and per-pathway rate limits.
+The enforced gas depends on the destination: `lzReceiveGas` in `registry/policy.json`.
 
 > `test/OFTDeployment.t.sol` reads the **live** config of already-deployed mesh
 > chains — it cannot validate a not-yet-deployed chain. Use the `01` simulation
@@ -135,7 +136,7 @@ Run it before executing the step 5 proposals. It reverts on any mismatch in:
 - roles: owner, proxy-admin owner and delegate are the timelock, pauser is the EOA, unpauser is the Safe, no minter
 - supply, which must be zero (set `ALREADY_LIVE=true` on a chain that already bridges)
 - timelock delay (3 days) and roles, and the controller Safe's owners, threshold, modules, guard and handler
-- with a peer allow-list: peers, pinned libraries, 4-of-4 DVNs @ 45 confirmations, enforced options, rate limits
+- with a peer allow-list: peers, pinned libraries, 4-of-4 DVNs @ 45 confirmations, enforced options (gas per destination), rate limits
 
 Then run `node tools/verify-deployment.mjs --chain <chainKey>`. It also rebuilds the timelock's role holders and
 the OFT's peers from events, and exits 1 on any failed check.
@@ -193,7 +194,8 @@ by **bare contract name**, not the `@openzeppelin/...` path (forge errors
 EXPLORER=https://8crv4vmq6tiu1yqr.blockscout.com/api/
 V="--verifier blockscout --verifier-url $EXPLORER --chain 4663 --compiler-version 0.8.22"
 
-# 1. OFT implementation — constructor(address endpoint)
+# 1. OFT implementation deployed before the OFT controls: constructor(address endpoint).
+#    A chain deployed from this version takes constructor(address endpoint, address blockedLib), both in the registry.
 forge verify-contract 0x08DB0DB9b5F2dcbBFDc26FF411FB2026e81DA748 \
   contracts/EtherfiOFTUpgradeable.sol:EtherfiOFTUpgradeable $V \
   --constructor-args "$(cast abi-encode 'constructor(address)' 0x6F475642a6e85809B1c36Fa62763669b1b48DD5B)"

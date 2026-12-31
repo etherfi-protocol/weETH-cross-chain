@@ -425,7 +425,7 @@ contract DryRunRobinhood is Script {
     }
 
     // -------------------------------------------------------------------------
-    // Stage 5 — Enforced options (msgType 1 & 2, policy gas, 3 EIDs)
+    // Stage 5: Enforced options (msgType 1 & 2, policy gas, 3 EIDs)
     // -------------------------------------------------------------------------
 
     function _step5_enforcedOptions() internal {

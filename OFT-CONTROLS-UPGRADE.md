@@ -1,23 +1,27 @@
 # weETH OFT controls upgrade
 
 This upgrade adds incident controls to the weETH L2 OFT (`EtherfiOFTUpgradeable`) and the Ethereum
-adapter (`EtherfiOFTAdapterUpgradeable`). Every control is off after the upgrade, except the
-address zero check. Governance turns each one on separately.
+adapter (`EtherfiOFTAdapterUpgradeable`). After the rollout batches in this document, every upgraded
+chain runs Blacklist mode with an empty blacklist and an escrow set. Nothing is paused and nobody is
+blocked. The contracts themselves start with every control off except the address zero check, so the
+batches are what turns Blacklist mode on.
+
+To cut one chain off in an incident, go to [Cut one chain off](#cut-one-chain-off).
 
 ## What changes
 
 | Control | What it does | Who can use it | Code |
 |---------|--------------|----------------|------|
 | Global pause (`pauseBridge`) | Exists today. Stops sends and receives. On the L2 token it now also stops `mint`, so the native-minting sync pool cannot mint while the bridge is paused. | `PAUSER` pauses, `UNPAUSER` unpauses. | OpenZeppelin `Pausable` (unchanged) |
-| Lane pause (`setLanePaused`) | Pauses one peer chain in both directions. Other lanes keep working. A message for a paused lane stays in the endpoint and delivers after the unpause. Setting the state a lane already has reverts. | `PAUSER` pauses, `UNPAUSER` unpauses. | Custom, the shared `LanePause.sol` used by every ether.fi OFT repo |
+| Lane pause (`setLanePaused`) | Pauses one peer chain in both directions. Other lanes keep working. A message for a paused lane stays in the endpoint and delivers after the unpause. Setting the state a lane already has does nothing. | `PAUSER` pauses, `UNPAUSER` unpauses. | Custom, the shared `LanePause.sol` used by every ether.fi OFT repo |
 | Blacklist and whitelist | Blocks addresses from transferring, receiving, minting and bridging out. Modes: Open (default), Blacklist, Whitelist. The lists are enumerable (`getBlacklist`, `blacklistedCount`). | `BLACKLISTER` and `WHITELISTER` edit the lists. The owner picks the mode. | LayerZero `AllowlistBaseUpgradeable` 4.0.27 |
-| Credit redirect | Sends bridged tokens meant for a blocked recipient to an escrow, so the LayerZero message still completes. Must be set before a non-Open mode, and cannot be cleared while one is on. The config points at this contract as the allowlist. | Owner | LayerZero `CreditRedirectBaseUpgradeable` 4.0.27 |
+| Credit redirect | Sends bridged tokens meant for a blocked recipient to an escrow, so the LayerZero message still completes. Must be set before a non-Open mode, and cannot be cleared while one is on. The config must name this contract as the allowlist. The escrow cannot be this contract, and on the adapter it cannot be weETH. | Owner | LayerZero `CreditRedirectBaseUpgradeable` 4.0.27 |
 | Per-lane rate limits | Exist today. Unchanged. | Owner | `PairwiseRateLimiter` (unchanged) |
 | Aggregate inbound cap (adapter only) | One inbound limit shared by every lane, checked next to the lane's own limit. Stored in `PairwiseRateLimiter` under key `AGGREGATE_INBOUND_EID` (0, which is no LayerZero endpoint id). | Owner, with `setInboundRateLimits` | `PairwiseRateLimiter` (unchanged), plus one call in `_credit` |
 | Address zero recipient | `quoteSend` and `send` revert with `ZeroRecipient` when the low 20 bytes of the recipient are empty. An inbound message to address zero completes without minting or releasing anything and emits `UndeliverableCredit`. | Always on | Custom, in `OFTControls` |
-| Message operator calls | `skip`, `clear`, `nilify` and `burn` call the endpoint as the OApp, so a stuck or bad packet can be handled without the timelock. | `MESSAGE_OPERATOR` | Custom, in `OFTControls` |
+| Message operator calls | `clear`, `nilify` and `burn` call the endpoint as the OApp, so a stuck or bad packet can be handled without the timelock. | `MESSAGE_OPERATOR` | Custom, in `OFTControls` |
 | Revoke a pauser (`revokePauser`) | Removes `PAUSER` from one address. It cannot grant anything or touch another role, and it reverts with `NotPauser` when the address holds no `PAUSER`. | `UNPAUSER` | Custom, one function per role system |
-| Block a pathway (`blockPathway`) | The OApp sets its own send and receive library for one lane to LayerZero's `BlockedMessageLib`, with no grace period. Nothing new is sent or verified on that lane. There is no unblock function. | `UNPAUSER` blocks. Only the LayerZero delegate (the owner timelock) sets the libraries back. | Custom, in `OFTControls` |
+| Block a pathway (`blockPathway`) | The OApp sets its own send and receive library for one lane to LayerZero's `BlockedMessageLib`, with no grace period. Nothing new is sent or verified on that lane. A side that is already blocked is left alone. There is no unblock function. | `UNPAUSER` blocks. Only the LayerZero delegate (the owner timelock) sets the libraries back. | Custom, in `OFTControls` |
 
 The adapter sets the aggregate inbound cap in the upgrade transaction itself, through
 `ProxyAdmin.upgradeAndCall` and `initializeAggregateInboundLimit` (`reinitializer(3)`, callable only by
@@ -26,10 +30,11 @@ would stop every inbound transfer between the upgrade and the owner's call. The 
 Ethereum (10-day timelock) is not the adapter owner (48-hour timelock), so the owner cannot set it in
 the same batch. The initializer reverts on a limit or window of 0. `UpgradeBatch.s.sol` takes the value
 from `aggregateInboundLimit` and `aggregateInboundWindow` in `registry/oft-controls.json` and fails if
-either is missing, empty or 0. It also prints the cap that binds nothing under the adapter's live lane
-limits (at least their sum, refilling at least as fast as all lanes together) and notes when the policy
-value is below it. The policy holds 37,320 weETH per 4 hours, which is that value on 2026-12-23 (the
-lane limits sum to 37,110), so the cap binds nothing until the owner lowers it.
+either is missing, empty or 0, if the window is longer than 30 days, or if the cap is below the largest
+inbound lane limit. It prints the sum of the live inbound lane limits. When the cap is below that sum it
+prints a note, because the cap can then stop a transfer that the lane's own limit would allow. The
+policy holds 37,320 weETH per 4 hours. The lane limits summed to 37,110 weETH per 4 hours on 2026-12-23,
+so on that day the cap was above every combination of lanes.
 
 ## Roles and who holds them
 
@@ -39,22 +44,22 @@ today. New: `BLACKLISTER` 4, `WHITELISTER` 5, `MESSAGE_OPERATOR` 6. The adapter 
 roles on both contracts, as today. The owner revokes any role; `UNPAUSER` can also revoke `PAUSER`
 with `revokePauser`, and nothing else.
 
-`registry/oft-controls.json` holds the assignment below. I read the current holders on-chain on
-2026-10-23 and read `UNPAUSER`, `PAUSER`, the owner and the LayerZero delegate again on 2026-12-23
-(`roleHolders` on the Solady chains, `hasRole` on the OpenZeppelin chains and Ethereum). Nothing
-changed.
+`registry/oft-controls.json` holds the assignment below. Every role is a list, so it can have more than
+one holder. The right-hand column is what the chains returned on 2026-12-23 (`roleHolders` on the Solady
+chains, `hasRole` on the OpenZeppelin chains and Ethereum).
 
 | Role | Holder after the upgrade | Today on-chain |
 |------|--------------------------|----------------|
-| `PAUSER` | `0x9AF1298993DC1f397973C62A5D47a284CF76844D` on every chain. It is an EOA. | Same on every chain |
+| `PAUSER` | The EOA `0x9AF1298993DC1f397973C62A5D47a284CF76844D` on every chain, and the same Safe as `UNPAUSER`. | The EOA only |
 | `UNPAUSER` | Canonical Controller Safe `0x7a00657a…` on every L2. Operating Safe `0x2aCA7102…` on Ethereum. | Canonical on Base, Avalanche, Ink, Monad, Robinhood, Stable, Arc. A legacy Safe on OP (`0x764682c7…`), BNB (`0xD568c4D4…`), Linea (`0xe4ff196C…`), Unichain (`0xe54449CB…`), HyperEVM (`0xf27128a5…`) and Plasma (`0x8faD84C9…`). Operating Safe on Ethereum. |
 | `MINTER` | Native-minting sync pool: Base `0xc38e046d…`, OP `0xC9475e18…`. None elsewhere. | Same |
-| `BLACKLISTER`, `WHITELISTER` | The same Safe as `UNPAUSER`. Both do nothing while the mode is Open. | New |
-| `MESSAGE_OPERATOR` | Not chosen yet. The policy leaves it empty and the script skips the grant until it is set. | New |
+| `BLACKLISTER`, `WHITELISTER` | The same Safe as `UNPAUSER`. The whitelist does nothing in Blacklist mode. | New |
+| `MESSAGE_OPERATOR` | The same Safe as `UNPAUSER`. | New |
+| Escrow (an address, not a role) | The same Safe as `UNPAUSER`. | New |
 
-Moving `UNPAUSER` to the canonical Safe on the six legacy-Safe chains is the fix the 2026-09-23
-unpauser audit recommended. It needs no extra batch, because the 8 chains still on OpenZeppelin
-roles must re-grant every role in the upgrade batch anyway.
+The 8 chains still on OpenZeppelin roles need every role granted again in the upgrade batch. On the six
+legacy-Safe chains that batch grants `UNPAUSER` to the canonical Safe only, so the legacy Safe no longer
+holds it.
 
 Governance on-chain:
 
@@ -64,7 +69,13 @@ Governance on-chain:
 | Every L2 | `0x851Dd540…`, 72 hour delay (Stable: `0xd2D4171A…`) | The same timelock | Canonical Safe `0x7a00657a…` |
 
 On the L2s the ProxyAdmin and the OFT share a timelock, so the upgrade and the role grants go in one
-batch. Ethereum needs two batches because its timelocks differ.
+batch, `upgrade`. Ethereum has three batches because its timelocks differ:
+
+| Batch | Timelock | What it does | When |
+|-------|----------|--------------|------|
+| `options` | 48 hours | Raises the enforced delivery gas toward Monad | Any time, and first |
+| `upgrade` | 10 days | Upgrades the adapter and sets the aggregate inbound cap | After the L2 batches have raised the gas toward Ethereum |
+| `roles` | 48 hours | Grants the roles, sets the escrow, turns on Blacklist mode | Schedule it after `upgrade` executes |
 
 ### What `UNPAUSER` can do after the upgrade
 
@@ -104,7 +115,7 @@ six legacy-Safe chains the legacy Safe loses `UNPAUSER` with the move to Solady 
   (ERC-7201) storage: `etherfi.storage.LanePause` (slot `0x577f33f7…07ba00`, checked in
   `test_LanePause_StorageSlotIsTheSharedNamespace`) and the LayerZero allowlist and credit redirect
   namespaces.
-- With the defaults (Open mode, no credit redirect, no pause, no lane pause), `send`, `quoteSend`,
+- With every control off (Open mode, no credit redirect, no pause, no lane pause), `send`, `quoteSend`,
   `quoteOFT` and `lzReceive` return the same results as before for every recipient except address zero.
 
 ## How it is built
@@ -124,25 +135,27 @@ Custom code, and why:
   OpenZeppelin `Pausable`: `IPauseByID` declares `error Paused(uint256)`, which collides with
   OpenZeppelin's `event Paused(address)`, and both define a `whenNotPaused` modifier. LayerZero's
   `PauseBaseUpgradeable` collides with `PauseByIDBaseUpgradeable` the same way.
-- Message operator calls (about 20 lines). LayerZero's `OAppMessagingChannelBaseUpgradeable` needs
+- Message operator calls. LayerZero's `OAppMessagingChannelBaseUpgradeable` needs
   the newer LayerZero OApp base, which these proxies do not run.
-- `blockPathway` (3 lines) and the `BLOCKED_LIB` immutable. LayerZero has no module for an OApp to
+- `blockPathway` and the `BLOCKED_LIB` immutable. LayerZero has no module for an OApp to
   block its own lane. `BLOCKED_LIB` is a constructor argument, not a caller argument, because a
   registered library other than `BlockedMessageLib` could still verify messages under weaker
   settings. The constructor rejects address 0, which the endpoint reads as "use the default
   library".
-- `revokePauser` (2 lines per contract). Solady `EnumerableRoles` has no role-admin mechanism and the
+- `revokePauser`, one function per contract. Solady `EnumerableRoles` has no role-admin mechanism and the
   adapter's `grantRole` and `revokeRole` are owner-only, so each contract gets one function that can
   only remove `PAUSER`.
 - Aggregate inbound cap (one check plus a 7-line reinitializer). LayerZero's
   `RateLimiterBaseUpgradeable` cannot be inherited next to `PairwiseRateLimiter`: both declare
   structs named `RateLimit` and `RateLimitConfig`. Reusing `PairwiseRateLimiter` keeps it unchanged.
-- The credit redirect guard in `setAllowlistMode` and `setCreditRedirectConfig` (2 lines).
-- A transfer checks the sender and the recipient. It does not check a blocked spender, which can
-  only move tokens whose owner approved it.
+- The checks in `setAllowlistMode` and `setCreditRedirectConfig`. `setCreditRedirectConfig` keeps the
+  LayerZero signature, which `ICreditRedirect` requires, and accepts only this contract as the allowlist.
+- A transfer checks the sender and the recipient, not the spender. An address on the blacklist can
+  still call `transferFrom` between two addresses that are not on it, if the owner of the tokens
+  approved it. The owner stops that by setting the approval to 0.
 
-Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 23,353 (1,223 to spare)
-and the adapter 21,858 (2,718 to spare).
+Size (runtime bytes, optimizer runs 200, limit 24,576): the L2 token is 23,930 (646 to spare)
+and the adapter 22,541 (2,035 to spare).
 
 OpenZeppelin moves from 5.0.1 and 5.0.2 to 5.3.0. The bump changes the bytecode of every contract
 this repo rebuilds, so rebuilding a contract this PR does not upgrade no longer reproduces its
@@ -157,12 +170,12 @@ deployed bytecode.
   implementation. Existing `PAUSER`, `UNPAUSER` and `MINTER` holders are not carried over. The
   batch re-grants them. `grantRole` and `hasRole(bytes32,address)` disappear on those chains.
   Ethereum, Ink, Monad, Robinhood, Stable and Arc keep their roles.
-- Whoever holds `BLACKLISTER` can freeze any address once the owner sets Blacklist mode. Grant it
-  to a Safe, not a key.
+- The batches turn on Blacklist mode, so whoever holds `BLACKLISTER` can freeze any address from then
+  on. Grant it to a Safe, not a key.
 - A global pause on the L2 token also stops the sync pool's `mint`. A sync-pool deposit on Base or
   OP reverts while the bridge is paused.
 - `setAllowlistMode` reverts for Blacklist or Whitelist until `setCreditRedirectConfig` sets an
-  escrow. Set the config's allowlist to the OFT's own address.
+  escrow. The config's allowlist must be the OFT's own address.
 - A message to address zero that is stuck in the endpoint today can be executed by anyone after the
   upgrade. It credits nobody. The tokens stay burned on the source L2, or locked in the adapter when
   they were sent from Ethereum, and the adapter then holds more weETH than the L2s can redeem.
@@ -172,97 +185,215 @@ deployed bytecode.
 - `blockPathway` stops new packets, not ones already verified. A packet verified before the block
   can still execute. Pause the lane (or the bridge) as well to hold those; they deliver after the
   unpause. Outbound, `quoteSend` and `send` revert on the blocked lane.
-- `blockPathway` reverts with LayerZero's `LZ_SameValue` when the lane's send or receive library is
-  already `BLOCKED_LIB`, including a lane the delegate blocked on one side only.
+- `blockPathway` changes only the side that is not blocked yet, so calling it on a lane that is already
+  blocked, or blocked on one side, succeeds.
+- `setLanePaused` does nothing when the lane is already in that state. One repeated lane does not revert a
+  prepared batch.
 - Unblocking takes the delegate's timelock: 48 hours on Ethereum, 72 hours on the L2s. The batch
   calls `endpoint.setSendLibrary` and `endpoint.setReceiveLibrary` with the lane's previous
   libraries (grace period 0).
 - A revoked pauser keeps every other role it holds. The owner grants `PAUSER` again through the
   timelock.
 
+## Delivery gas
+
+The source chain fixes how much gas LayerZero's executor gives a delivery on the destination. The upgraded
+contracts need more than the old ones, because each delivery also reads the allowlist and the escrow.
+`registry/policy.json` holds the amount per destination in `lzReceiveGas`:
+
+| Destination | Gas enforced on every chain that sends to it |
+|-------------|----------------------------------------------|
+| Ethereum | 250,000 |
+| Monad | 275,000 |
+| Every other chain | 170,000 |
+
+These are the smallest `lzReceive` gas amounts that deliver, measured on forks in Blacklist mode with cold
+storage. "Compose" is a transfer that also carries a 256-byte message for the recipient. The first
+delivery on a lane after the upgrade costs more on some chains because it fills empty rate limit slots.
+
+| Destination | Delivery | New recipient | Blocked recipient, empty escrow | New recipient, compose | Blocked recipient, compose |
+|-------------|----------|---------------|---------------------------------|------------------------|----------------------------|
+| Ethereum | First | 146,749 | 150,835 | 180,377 | 184,462 |
+| Ethereum | Later | 125,613 | 129,698 | 159,241 | 163,327 |
+| Monad | Any | 167,116 | 169,187 | 206,603 | 208,676 |
+| Arc | First | 122,416 | 126,560 | 156,104 | 160,188 |
+| Arc | Later | 84,999 | 88,966 | 118,449 | 122,534 |
+| BNB | First | 105,366 | 109,451 | 138,993 | 143,078 |
+| BNB | Later | 84,999 | 88,966 | 118,449 | 122,534 |
+| Base | First | 87,782 | 91,808 | 121,350 | 125,436 |
+| Base | Later | 84,999 | 88,966 | 118,449 | 122,534 |
+
+The other nine upgraded L2s need the same gas as Base or up to 236 less. The first delivery on Ethereum
+moves by a few hundred gas between blocks.
+
+`UpgradeBatch.s.sol` raises the enforced gas on every lane that is below the policy. It never lowers it. The
+source chains must raise the gas toward a chain before that chain runs the new code, so the order in
+[Rollout](#rollout) matters. Blast, Mode, zkSync, Swell, Morph and Scroll take no upgrade and stay at
+170,000 toward Ethereum. A plain transfer from them fits. A 256-byte compose does not, unless the sender
+adds gas in the extra options. The script prints a note for each lane like this. A delivery that runs out
+of gas stays in the endpoint, and anyone can execute it again with more gas.
+
 ## Scripts
 
-All three read the chain from `registry/chains.json` through `TARGET_CHAIN`.
+Each script reads the chain from `registry/chains.json` through `TARGET_CHAIN`, and the wanted roles,
+escrow, mode and cap from `registry/oft-controls.json`. Pass `--disable-block-gas-limit` to all of them
+except `DeployImpl.s.sol`. HyperEVM needs it, and it does no harm elsewhere.
 
-1. `scripts/oft-controls/DeployImpl.s.sol` deploys the implementation through the CREATE3
-   factory, so it lands at the same address on every chain. It reads the endpoint and
-   `BLOCKED_LIB` from the registry, checks the immutables, and skips a chain that already has it.
-   It fails unless `BLOCKED_LIB` equals the endpoint's own `blockedLibrary()`, the
-   `BlockedMessageLib` the endpoint deployed and registered in its constructor.
+1. `scripts/oft-controls/DeployImpl.s.sol` deploys the implementation with CREATE2 through the CreateX
+   factory. The address depends on the code. The code holds the chain's endpoint and `BLOCKED_LIB`, so
+   chains that share both share the address, and any change to the contracts gives a new one. The script
+   skips a chain that already has it. It compares the code hash with a local build, and it checks that
+   `BLOCKED_LIB` is the endpoint's own `blockedLibrary()`, the `BlockedMessageLib` the endpoint deployed
+   and registered in its constructor.
 
    ```bash
    TARGET_CHAIN=base forge script scripts/oft-controls/DeployImpl.s.sol --rpc-url <rpc> --broadcast
    ```
 
-2. `scripts/oft-controls/UpgradeBatch.s.sol` builds the timelock batches from live state and writes
-   Safe bundles to `output/oft-controls/<chain>-<batch>-{schedule,execute}.json`.
+2. `scripts/oft-controls/UpgradeBatch.s.sol` builds the timelock batches from live state. It runs them
+   through the timelocks on the fork, checks the result, and only then writes the Safe bundles to
+   `output/oft-controls/<chain>-<batch>-{schedule,execute}.json`. It deletes the bundles of an earlier run
+   first, so a failed run leaves none. `OFT_CONTROLS_OUT` changes the folder.
 
    ```bash
-   TARGET_CHAIN=base OFT_CONTROLS_IMPL=0x... forge script scripts/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>
+   TARGET_CHAIN=base OFT_CONTROLS_IMPL=0x... forge script scripts/oft-controls/UpgradeBatch.s.sol \
+     --rpc-url <rpc> --disable-block-gas-limit
    ```
 
-   It gates on what it reads:
-   - The timelocks are the live owners of the ProxyAdmin and the OFT. The proposer and executor
-     are the first addresses in the policy that hold those roles on the timelock.
-   - It refuses to run if the registry ProxyAdmin is not the proxy's admin, the implementation
-     has the wrong endpoint, its `BLOCKED_LIB` is not the endpoint's `blockedLibrary()`, or the
-     proxy already runs this implementation.
-   - It grants a role only when the holder does not hold it, so no call is a no-op that could
-     revert at execution. A policy minter that does not hold `MINTER` today is skipped.
-   - An empty address in the policy skips that role and prints why.
-   - On Ethereum it reads the aggregate cap from the policy and fails if it is missing, empty or 0.
-     It compares it with every registry lane's live inbound limit on the adapter.
+   It stops when:
+   - the implementation's code hash differs from a local build, or the proxy already runs it,
+   - the registry ProxyAdmin, timelock, endpoint or `BLOCKED_LIB` differs from the live chain,
+   - the policy names no `pauser` or no `unpauser`,
+   - a `messageOperator` or the escrow has no code, or the escrow is the OFT or the locked token,
+   - the mode is Whitelist, because the batch would turn it on with an empty list,
+   - a live peer is not an OFT in the registry,
+   - one side of a lane may send more than the other side accepts, or a lane's window is 0 or over 30 days,
+   - an L2 minter is live but missing from the policy, or in the policy but not live,
+   - on Ethereum, the aggregate cap fails the checks described under [What changes](#what-changes).
 
-3. `tools/anvil-oft-controls.sh` rehearses the whole thing on two anvil forks (Ethereum and Base):
+   It grants a role only when the holder will not hold it after the upgrade. The proposer and executor are
+   the first addresses in the policy that hold those roles on the timelock.
+
+   The lane check reads the other side of each lane from `WEETH_RPC_<chain>`, or from the registry RPC. If a
+   chain has no working RPC, name it in `OFT_CONTROLS_UNCHECKED_LANES=blast,morph`. The script then prints
+   `NOT CHECKED` for that lane, and you compare its limits by hand.
+
+3. `scripts/oft-controls/CheckUpgrade.s.sol` checks a live chain after its batches have executed. It
+   compares the code hash, owners, delegate, every role holder, the mode, the escrow, the aggregate cap,
+   pauses, peers and enforced gas with the registry. It prints `OK` or `FAIL` per check and exits with an
+   error on any `FAIL`. On Ethereum, run it after the `roles` batch.
+
+   ```bash
+   TARGET_CHAIN=base forge script scripts/oft-controls/CheckUpgrade.s.sol --rpc-url <rpc> --disable-block-gas-limit
+   ```
+
+4. `scripts/oft-controls/cut-off-chain.sh` writes the transactions that cut one chain off. See
+   [Cut one chain off](#cut-one-chain-off).
+
+5. `tools/anvil-oft-controls.sh` rehearses the rollout on two anvil forks, Ethereum and Base. It needs RPCs
+   that serve historical state. Set `ETH_RPC` and `BASE_RPC`, and `WEETH_RPC_<chain>` for the chains on
+   the other side of their lanes, or name those chains in `OFT_CONTROLS_UNCHECKED_LANES`. Without `ETH_RPC`
+   and `BASE_RPC` it uses the Tenderly gateways. Its files go to `cache/oft-controls-rehearsal`.
 
    ```bash
    tools/anvil-oft-controls.sh
    ```
 
-   It deploys the implementations, builds the bundles, schedules them as the real proposers,
-   waits out the real delays, executes them, and checks that every read from before the upgrade
-   is unchanged and the roles and the aggregate cap are set. Then it sends real messages between
-   the forks, in both directions, and relays each packet through the destination endpoint. It uses
-   the new controls on those messages: a global pause that also stops a sync-pool mint, a lane
-   pause with a message that survives it, a message operator clearing a verified packet, a
-   blacklist that redirects to escrow and blocks bridging, a lowered aggregate cap that holds a
-   packet until it is raised, and a final check that the Base supply and the adapter's locked
-   weETH moved by the same amount. It needs an RPC that serves historical state. It defaults to
-   the Tenderly gateways. Set `ETH_RPC` and `BASE_RPC` to use others.
+   It deploys the implementations, builds the bundles, schedules them as the real proposers, waits out the
+   real delays and executes them. `CheckUpgrade.s.sol` then has to pass on both forks. It sends real
+   messages both ways, relays each packet through the destination endpoint, and uses each control on them.
+   Last, it runs `cut-off-chain.sh` on Base and sends the files it wrote.
+
+## Cut one chain off
+
+Use this when one chain must stop exchanging weETH with every other chain, for example because the chain
+itself or its bridge contract can no longer be trusted. `<eid>` is that chain's LayerZero endpoint id,
+`L2_EID` in `registry/chains.json` (30101 for Ethereum).
+
+Prepare the transactions. The script reads live state, simulates each call from its real sender and
+writes files. It sends nothing.
+
+```bash
+COMPROMISED_EID=<eid> scripts/oft-controls/cut-off-chain.sh          # every chain in the registry
+COMPROMISED_EID=<eid> scripts/oft-controls/cut-off-chain.sh base op  # only these chains
+```
+
+Set `WEETH_RPC_<chain>` for each chain. Without it the script uses the registry RPC. The files go to
+`output/cut-off/<eid>/`. The summary puts each chain in one of three groups:
+
+- `ready to cut off`: the files for steps 1 and 2 are written.
+- `nothing to do`: the chain has no live lane to `<eid>`, or it is the chain being cut off.
+- `NOT CUT OFF`: the script failed, or the chain does not run these controls yet. In the second case the
+  only file is `<chain>-1-pause-whole-bridge-*.json`, which stops every lane of that chain.
+
+The script exits with an error when any chain is `NOT CUT OFF`, or when no chain has a lane to `<eid>`.
+
+Send the transactions in this order:
+
+1. Pause the lane on every chain: `<chain>-1-pause-lane-eoa.json` or `<chain>-1-pause-lane-safe.json`. One
+   `PAUSER` is enough, and the EOA is faster than the Safe. The script warns when the EOA has too little gas
+   on a chain. Do this first, because it also holds messages that LayerZero has already verified.
+2. Block the libraries on every chain: `<chain>-2-block-libraries-safe.json`, signed by the `UNPAUSER` Safe.
+   LayerZero then verifies nothing new on the lane, even if someone unpauses it.
+3. Later, when the decision is final, close the lane with `setPeer(<eid>, 0)` through the owner timelock: 48
+   hours on Ethereum, 72 hours on the L2s. The script does not write this batch.
+
+Check each chain after steps 1 and 2 by running the script again. It prints `STEP 1 SKIP` and `STEP 2 SKIP`
+for a chain that is done.
+
+What this does not cover:
+
+- The weETH contract on the chain being cut off. The files change only the other chains.
+- Tokens that were already delivered from `<eid>`. The `BLACKLISTER` can freeze the addresses that hold
+  them.
+- Native minting on Base and OP. A lane pause does not stop the sync pool. `pauseBridge` on the upgraded L2
+  token stops it, together with every lane of that chain. On a chain that is not upgraded, `pauseBridge`
+  does not stop minting, and the sync pool's rate limiter has its own `pauseContract()`.
+- Other tokens and apps on LayerZero. The files change only the weETH OFT.
+- Chains missing from `registry/chains.json`.
+
+To undo it:
+
+1. The owner timelock, as LayerZero delegate, calls `setSendLibrary` and `setReceiveLibrary` on the endpoint
+   with the lane's previous libraries and a grace period of 0. This takes 48 hours on Ethereum and 72 hours
+   on the L2s. `SEND_302` and `RECEIVE_302` in the registry hold the libraries.
+2. If step 3 ran, the owner timelock sets the peer back with `setPeer`. Put it in the same batch.
+3. The `UNPAUSER` Safe calls `setLanePaused(<eid>, false)`. Messages that were verified before the block
+   deliver after this, so clear the ones you do not want with `MESSAGE_OPERATOR` first.
 
 ## Test
 
-Unit tests, 77 tests, no network. They include `OFTControlsAttacks.t.sol`, which tries to abuse
-each control:
+Unit tests, no network:
 
 ```bash
-forge test --match-path 'test/OFTControls{L2,Adapter,Attacks}.t.sol'
+forge test --match-path 'test/OFTControls{L2,Adapter,Attacks,Scripts}.t.sol'
+forge test --match-path 'test/{CutOffChain,DeployScriptChecks}.t.sol'
+node --test "tools/*.test.mjs"
 ```
 
-Fork tests run `UpgradeBatch.s.sol` on each live chain and push its bundles through the real
-timelocks: the proposer Safe schedules, an execute one second early reverts, and the executor runs
-it after the real delay. Right after the upgrade step, before any other batch, they check that every
-read from before is unchanged, that a small inbound transfer from every registry chain with a peer and
-a nonzero inbound limit delivers (20 lanes on Ethereum, 75 across the 14 chains), and that a lane with
-a peer but no limit reverts. Then they check that `quoteSend`, `send` and `lzReceive` work through the
-real endpoint, the policy holders can use each control, two lanes together trip a lowered aggregate
-cap on Ethereum, and the message operator calls act on packets verified on the live endpoint by the
-live receive library. Last, `UNPAUSER` revokes the policy pauser (which then cannot pause the bridge or
-a lane, while every other role stays) and blocks the test lane: the old receive library can no longer
-verify, `quoteSend` and `send` revert on that lane, a packet verified before the block still executes
-unless the lane is paused, another lane still sends and receives, and the delegate restores the lane.
-Each test reads `WEETH_RPC_<chain>` when set and the registry RPC otherwise. Run them one at a time:
+Fork tests deploy with `DeployImpl.s.sol`, run `UpgradeBatch.s.sol` on each live chain and push its
+bundles through the real timelocks: the proposer Safe schedules, an execute one second early reverts, and
+the executor runs it after the real delay. Right after the upgrade step they check that every read from
+before is unchanged and that a small inbound transfer delivers from every registry chain with a peer and
+a nonzero inbound limit. Then `CheckUpgrade.s.sol` has to pass, the policy holders use each control, two
+lanes together trip a lowered aggregate cap on Ethereum, and the message operator calls act on packets
+verified on the live endpoint. Last, `UNPAUSER` revokes the pausers and blocks the test lane, another
+lane still sends and receives, and the delegate restores the blocked lane. Run one chain at a time:
 
 ```bash
-forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test 'test_Fork_(ethereum|base|ink)' --threads 1
-forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test hyperEVM --disable-block-gas-limit
-forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test monad --network monad
+forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test 'test_Fork_base\(' \
+  --disable-block-gas-limit --threads 1
 ```
 
-The before and after reads include `getAmountCanBeSent` and `getAmountCanBeReceived` on the test lane.
-When a live transfer on that lane is still in flight at the fork block, its limit refills across the
-timelock wait and the read changes. That happened on OP on 2026-12-23; the test passed at block
-161200000 (`WEETH_FORK_BLOCK_op`, with an archive RPC in `WEETH_RPC_op`).
+`test/DeliveryGasFork.t.sol` measures the delivery gas above. It fails when a delivery on a used lane needs
+more than 80% of the policy value, or when the first delivery after the upgrade does not fit in all of it:
+
+```bash
+forge test --match-path test/DeliveryGasFork.t.sol --match-test 'test_Fork_base\(' \
+  --isolate --disable-block-gas-limit -vv
+```
+
+Both read `WEETH_RPC_<chain>` when set and the registry RPC otherwise. Add `--network monad` for Monad.
 
 ## BlockedMessageLib per chain
 
@@ -285,13 +416,26 @@ it to the implementation constructor.
 
 ## Rollout
 
-This PR changes contracts, scripts and tests. The rollout is separate. Steps, with owners:
+This PR changes contracts, scripts and tests. The rollout is separate. Before the first batch:
 
-1. Fill in `messageOperator` in `registry/oft-controls.json`. Owner: ether.fi security.
-2. Audit the implementation. Owner: ether.fi security.
+1. Audit the implementation. Owner: ether.fi security.
+2. Every live peer must be an OFT in `registry/chains.json`. `UpgradeBatch.s.sol` stops on any other peer and
+   prints its endpoint id. Add that chain to the registry, or have the owner timelock close the lane with
+   `setPeer(<eid>, 0)`. Owner: ether.fi protocol team.
 3. Deploy the implementation on each chain with `DeployImpl.s.sol`. Owner: deployer.
-4. Per chain, run `UpgradeBatch.s.sol` from live state and propose the schedule bundle. Owner: the
-   proposer Safe for that timelock. Ethereum has two bundles. Schedule the second after the
-   upgrade executes.
-5. After the delay, execute the bundle, then run `tools/verify-deployment.mjs` against the chain.
-6. Before a non-Open mode, set the credit redirect config with the owner.
+
+Then schedule and execute the batches in this order. For each one, run `UpgradeBatch.s.sol` from live state and
+propose the schedule bundle. Owner: the proposer Safe for that timelock.
+
+1. Ethereum `options` and Base `upgrade`.
+2. Every other L2 `upgrade` except Monad. These batches also raise the gas toward Ethereum and Monad.
+3. Monad `upgrade`, after every chain with a lane to Monad enforces the new gas.
+4. Ethereum `upgrade`, after every upgraded L2 enforces the new gas toward Ethereum.
+5. Ethereum `roles`, scheduled after step 4 executes.
+
+After each batch executes:
+
+1. Run `CheckUpgrade.s.sol` on that chain. On Ethereum, run it after `roles`.
+2. Set the chain's `OFT_IMPL` in `registry/chains.json` to the new implementation.
+
+A chain is done when `CheckUpgrade.s.sol` prints no `FAIL` row for it and the registry holds its new `OFT_IMPL`.
