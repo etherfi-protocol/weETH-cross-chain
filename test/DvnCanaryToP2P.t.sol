@@ -48,7 +48,8 @@ struct UlnConfig {
 //   1. the exact queued batch is Done on the timelock — the config came from governance, and the
 //      bytes that executed are the bytes the 3CP proposed;
 //   2. every in-scope pathway is a clean 4-of-4 at 45 confirmations on BOTH the send and the
-//      receive library, containing P2P and no longer containing Canary;
+//      receive library, containing P2P and no longer containing Canary, with the optional DVNs
+//      that `optionalSendDvns` in registry/policy.json lists for that send, and none elsewhere;
 //   3. peers are untouched — a DVN swap must not sever a pathway;
 //   4. the bridge still works: weETH sends out, the send bills the NEW DVN set, weETH credits in.
 //
@@ -64,9 +65,11 @@ contract DvnCanaryToP2PTest is ChainFork {
     uint8 constant EXPECTED_REQUIRED_COUNT = 4;
 
     string json;
+    string policy;
 
     function setUp() public {
         json = vm.readFile("test/fixtures/dvn-canary-to-p2p.json");
+        policy = vm.readFile("registry/policy.json");
     }
 
     // One test per chain: a single test body forking all 12 chains exhausts EVM memory.
@@ -124,6 +127,28 @@ contract DvnCanaryToP2PTest is ChainFork {
         c.eids = json.readUintArray(string.concat(p, ".eids"));
     }
 
+    /// The optional DVNs a ULN config must hold.
+    struct OptionalDvns {
+        uint256 count;
+        uint256 threshold;
+        address[] dvns;
+    }
+
+    function _noOptionalDvns() internal pure returns (OptionalDvns memory none) {}
+
+    /// `optionalSendDvns` in registry/policy.json for sends from `chain` to `eid`. None when it lists no such lane.
+    function _optionalSendDvns(string memory chain, uint32 eid) internal view returns (OptionalDvns memory o) {
+        string memory entry = string.concat(".optionalSendDvns.", chain);
+        if (!vm.keyExistsJson(policy, entry)) return o;
+        uint256[] memory eids = policy.readUintArray(string.concat(entry, ".eids"));
+        for (uint256 i = 0; i < eids.length; i++) {
+            if (eids[i] != eid) continue;
+            o.count = policy.readUint(string.concat(entry, ".optionalDVNCount"));
+            o.threshold = policy.readUint(string.concat(entry, ".optionalDVNThreshold"));
+            o.dvns = policy.readAddressArray(string.concat(entry, ".dvns"));
+        }
+    }
+
     function _runChain(uint256 i) internal returns (uint256 asserted) {
         string memory p = _base(i);
         _fork(json.readString(string.concat(p, ".name")));
@@ -136,9 +161,10 @@ contract DvnCanaryToP2PTest is ChainFork {
 
         // --- end state: clean 4-of-4, P2P in, Canary out, sorted, on both libs
         for (uint256 k = 0; k < c.eids.length; k++) {
-            _assertFinal(c, c.sendLib, uint32(c.eids[k]), "send");
-            _assertFinal(c, c.recvLib, uint32(c.eids[k]), "recv");
-            _assertPeerIntact(c, uint32(c.eids[k]));
+            uint32 eid = uint32(c.eids[k]);
+            _assertFinal(c, c.sendLib, eid, "send", _optionalSendDvns(c.name, eid));
+            _assertFinal(c, c.recvLib, eid, "recv", _noOptionalDvns());
+            _assertPeerIntact(c, eid);
             asserted += 2;
         }
 
@@ -294,7 +320,8 @@ contract DvnCanaryToP2PTest is ChainFork {
     }
 
     /// Scan the recorded logs for `DVNFeePaid(address[],address[],uint256[])` and assert the
-    /// required set LayerZero actually billed is the post-swap set: P2P in, Canary out.
+    /// required set LayerZero actually billed is the post-swap set, P2P in and Canary out, and that
+    /// the optional set is the one registry/policy.json lists for the lane.
     function _assertPaidNewDvnSet(Cfg memory c, uint32 dstEid) internal {
         bytes32 topic = keccak256("DVNFeePaid(address[],address[],uint256[])");
         Vm.Log[] memory logs = vm.getRecordedLogs();
@@ -310,8 +337,9 @@ contract DvnCanaryToP2PTest is ChainFork {
                 string.concat(c.name, " send to eid ", vm.toString(uint256(dstEid)), ": DVNFeePaid");
 
             assertEq(required.length, 4, string.concat(where, " required count != 4"));
-            assertEq(optional.length, 0, string.concat(where, " has optional DVNs"));
-            assertEq(fees.length, 4, string.concat(where, " fee count != 4"));
+            address[] memory expectedOptional = _optionalSendDvns(c.name, dstEid).dvns;
+            assertEq(optional, expectedOptional, string.concat(where, " optional DVNs"));
+            assertEq(fees.length, 4 + expectedOptional.length, string.concat(where, " fee count"));
 
             bool sawP2P;
             for (uint256 j = 0; j < required.length; j++) {
@@ -334,7 +362,10 @@ contract DvnCanaryToP2PTest is ChainFork {
         u = abi.decode(raw, (UlnConfig));
     }
 
-    function _assertFinal(Cfg memory c, address lib, uint32 eid, string memory tag) internal view {
+    function _assertFinal(Cfg memory c, address lib, uint32 eid, string memory tag, OptionalDvns memory optional)
+        internal
+        view
+    {
         UlnConfig memory u = _read(c.endpoint, c.oft, lib, eid);
         address[] memory expected = c.expected;
         address canary = c.canary;
@@ -343,10 +374,10 @@ contract DvnCanaryToP2PTest is ChainFork {
 
         require(u.confirmations == EXPECTED_CONFIRMATIONS, string.concat(where, ": confirmations != 45"));
         require(u.requiredDVNCount == EXPECTED_REQUIRED_COUNT, string.concat(where, ": requiredDVNCount != 4"));
-        require(u.optionalDVNCount == 0, string.concat(where, ": optionalDVNCount != 0"));
-        require(u.optionalDVNThreshold == 0, string.concat(where, ": optionalDVNThreshold != 0"));
+        assertEq(u.optionalDVNCount, optional.count, string.concat(where, ": optionalDVNCount"));
+        assertEq(u.optionalDVNThreshold, optional.threshold, string.concat(where, ": optionalDVNThreshold"));
+        assertEq(u.optionalDVNs, optional.dvns, string.concat(where, ": optionalDVNs"));
         require(u.requiredDVNs.length == 4, string.concat(where, ": requiredDVNs length != 4"));
-        require(u.optionalDVNs.length == 0, string.concat(where, ": optionalDVNs not empty"));
 
         bool sawP2P;
         for (uint256 j = 0; j < 4; j++) {
