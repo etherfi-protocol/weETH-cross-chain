@@ -24,12 +24,12 @@ import {dirname, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {execFileSync} from "node:child_process";
 import {deliveryGas, enforcedOptions} from "./delivery-gas.mjs";
+import {NO_OPTIONAL_DVNS, optionalSendDvns, ulnTuple} from "./dvn-policy.mjs";
 import {
   TOPICS, currentRoleHolders, currentPeers, expectedPeers, firstBlockWithCode, scanLogs, unexpectedPeers,
 } from "./event-history.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const ULN_CONFIRMATIONS = "45";
 // EIP-1967 slots (TransparentUpgradeableProxy)
 const IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
@@ -99,8 +99,8 @@ const hasCode = (addr, rpc) => {
 const eqAddr = (a, b) => a !== null && b !== null && a.toLowerCase() === b.toLowerCase();
 const bytes32Addr = (addr) => "0x" + "0".repeat(24) + addr.replace(/^0x/, "").toLowerCase();
 const slotAddr = (val) => (val === null ? null : "0x" + val.replace(/^0x/, "").slice(24).toLowerCase());
-const ulnExpected = (dvns) =>
-  cast(["abi-encode", "f((uint64,uint8,uint8,uint8,address[],address[]))", `(${ULN_CONFIRMATIONS},4,0,0,[${dvns.join(",")}],[])`]);
+const ulnExpected = (policy, dvns, optional) =>
+  cast(["abi-encode", "f((uint64,uint8,uint8,uint8,address[],address[]))", ulnTuple(policy, dvns, optional)]);
 
 // A check row: {name, expected, actual, ok, cmd}. ok: true|false|null (null = could not read).
 const row = (name, expected, actual, ok, cmd) => ({name, expected, actual, ok, cmd});
@@ -278,7 +278,7 @@ function checkSafe(c, rpc, policy) {
 }
 
 // One pathway: OApp on `oappChain` must accept `peerEid` (peer OFT = expectedPeer).
-function checkPathway(oappC, rpc, peerEid, expectedPeer, limit, window, options) {
+function checkPathway(oappC, rpc, peerEid, expectedPeer, limit, window, {policy, options, optionalSend}) {
   const {LZ_DVN: dvns, SEND_302: sendLib, RECEIVE_302: recvLib} = oappC;
   const oapp = oappC.OFT;
   const ep = oappC.L2_ENDPOINT;
@@ -305,10 +305,10 @@ function checkPathway(oappC, rpc, peerEid, expectedPeer, limit, window, options)
         `cast call ${oapp} '${dir}RateLimits(uint32)(uint256,uint256,uint256,uint256)' ${peerEid} --rpc-url $RPC`));
     }
   }
-  const expUln = ulnExpected(dvns).toLowerCase();
-  for (const [name, lib] of [["SEND", sendLib], ["RECEIVE", recvLib]]) {
+  for (const [name, lib, optional] of [["SEND", sendLib, optionalSend], ["RECEIVE", recvLib, NO_OPTIONAL_DVNS]]) {
+    const expUln = ulnExpected(policy, dvns, optional).toLowerCase();
     const got = word(call(ep, "getConfig(address,address,uint32,uint32)(bytes)", rpc, oapp, lib, String(peerEid), "2"));
-    r.push(row(`${name} ULN config (4-of-4 DVN @ ${ULN_CONFIRMATIONS})`, "4 req DVNs, 0 optional", got ? short(got) : null,
+    r.push(row(`${name} ULN config (4-of-4 DVN @ ${policy.confirmations})`, `4 req DVNs, ${optional.count} optional`, got ? short(got) : null,
       got ? got.toLowerCase() === expUln : null,
       `cast call ${ep} 'getConfig(address,address,uint32,uint32)(bytes)' ${oapp} ${lib} ${peerEid} 2 --rpc-url $RPC`));
   }
@@ -359,12 +359,14 @@ function main() {
   ];
   // Target-side pathways
   const eids = c.peerEids || [];
-  const optionsFor = (eid) => enforcedOptions(deliveryGas(reg, policy, eid));
+  const pathwayPolicy = (sourceKey, eid) => ({
+    policy, options: enforcedOptions(deliveryGas(reg, policy, eid)), optionalSend: optionalSendDvns(policy, sourceKey, eid),
+  });
   const targetRows = [{sub: "all peers", rows: [checkPeerHistory(c, reg, rpc)]}];
   for (let i = 0; i < eids.length; i++) {
     const peerKey = eidToKey(reg, eids[i]);
     targetRows.push({sub: `→ peer ${peerKey || eids[i]} (EID ${eids[i]})`,
-      rows: checkPathway(c, rpc, eids[i], c.peerOfts[i], c.peerLimits[i], c.peerWindows[i], optionsFor(eids[i]))});
+      rows: checkPathway(c, rpc, eids[i], c.peerOfts[i], c.peerLimits[i], c.peerWindows[i], pathwayPolicy(args.chain, eids[i]))});
   }
 
   // Peer-side acceptance (each existing peer accepts the new chain's EID)
@@ -381,7 +383,7 @@ function main() {
     }
     const limit = Number(pc.CHAIN_ID) === 1 ? undefined : c.peerLimits[i];
     peerSections.push({title: `peer ${peerKey} (EID ${c.L2_EID} = ${args.chain})`,
-      rows: checkPathway(pc, prpc, c.L2_EID, c.OFT, limit, c.peerWindows[i], optionsFor(c.L2_EID)),
+      rows: checkPathway(pc, prpc, c.L2_EID, c.OFT, limit, c.peerWindows[i], pathwayPolicy(peerKey, c.L2_EID)),
       rpc: `<${peerKey.toUpperCase()}_MAINNET_RPC_URL>`, chainId: Number(pc.CHAIN_ID), safe: pc.CONTROLLER_SAFE});
   }
 

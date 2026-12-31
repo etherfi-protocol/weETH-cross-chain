@@ -27,6 +27,17 @@
   "requiredDVNCount": 4,
   "optionalDVNCount": 0,
   "optionalDVNThreshold": 0,
+  "optionalSendDvns": {
+    "base": {
+      "dvns": [
+        "0x1186113D724BB345B7B2F6F315d0A87a007D6D61"
+      ],
+      "optionalDVNCount": 1,
+      "optionalDVNThreshold": 1,
+      "eids": [30101, 30102, 30106, 30111, 30183, 30320, 30339, 30383, 30390, 30416, 30417]
+    }
+  },
+  "_optionalSendDvnsNote": "ether.fi DVN, optional, on Base sends. Keyed by source chain; eids are the destinations. Every other send config and every receive config has no optional DVN.",
   "confirmations": 45,
   "lzReceiveGas": {
     "default": 170000,

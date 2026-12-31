@@ -37,8 +37,9 @@ admin, timelock, and controller Safe.
   DVNs, controller Safe, and peer list change per chain. An upgrade deploys the next implementation with
   CREATE2, so its address depends on the code and on the chain's endpoint and blocked library.
 - **DVN policy.** Every pathway requires four DVNs (LayerZero Labs, Nethermind, Horizen, P2P) at
-  45 confirmations. `registry/policy.json` holds the policy, and `tools/dvn-policy.test.mjs`
-  enforces it.
+  45 confirmations. Sends from Base also carry the ether.fi DVN as an optional one, on the lanes that
+  `optionalSendDvns` lists. `registry/policy.json` holds the policy, and `tools/dvn-policy.test.mjs`
+  checks the registry against it.
 - **Rate limits.** On every OFT and on the mainnet adapter, `PairwiseRateLimiter` caps how much weETH
   each peer chain can send and receive in a time window.
 - **Governance.** Each chain has a controller Safe. Some OFTs are owned by the Safe directly
