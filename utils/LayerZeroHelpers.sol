@@ -76,24 +76,6 @@ library LayerZeroHelpers {
         return abi.encode(ulnConfig);
     }
 
-    // get a dead ULN (unreachable path)
-    function _getDeadUln() public pure returns (bytes memory) {
-        address[] memory requiredDVNs = new address[](1);
-        requiredDVNs[0] = 0x000000000000000000000000000000000000dEaD;
-        
-
-        UlnConfig memory ulnConfig = UlnConfig({
-            confirmations: 45,
-            requiredDVNCount: 1,
-            optionalDVNCount: 0,
-            optionalDVNThreshold: 0,
-            requiredDVNs: requiredDVNs,
-            optionalDVNs: new address[](0)
-        });
-
-        return abi.encode(ulnConfig);
-    }
-
     // Send or receive config for one lane: all four registry DVNs required, 45 confirmations
     function getDVNConfig(uint32 eid, address[4] memory lzDvn) internal pure returns (SetConfigParam[] memory) {
         SetConfigParam[] memory params = new SetConfigParam[](1);
