@@ -16,6 +16,10 @@ optimizer = true
 optimizer_runs = 200
 solc_version = "0.8.22"
 
+# The scripts and tests compare live code with creation code compiled into them. With dynamic linking, an
+# incremental build keeps the old copy after a contract changes, so the comparison would use old source.
+dynamic_test_linking = false
+
 # remove the hash of the metadata for more deterministic code 
 bytecode_hash = 'none'
 
