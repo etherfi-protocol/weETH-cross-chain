@@ -24,6 +24,9 @@ contract OFTEndpointMock {
     uint256 public lastGracePeriod;
     uint256 public libraryCalls;
 
+    mapping(address oapp => address) public delegates;
+    address public blockedLibrary;
+
     address public lastComposeTo;
     bytes public lastComposeMessage;
 
@@ -34,7 +37,13 @@ contract OFTEndpointMock {
         eid = _eid;
     }
 
-    function setDelegate(address) external {}
+    function setDelegate(address _delegate) external {
+        delegates[msg.sender] = _delegate;
+    }
+
+    function setBlockedLibrary(address _lib) external {
+        blockedLibrary = _lib;
+    }
 
     function quote(MessagingParams calldata, address) external pure returns (MessagingFee memory) {
         return MessagingFee(NATIVE_FEE, 0);
