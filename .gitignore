@@ -28,3 +28,6 @@ workspace.code-workspace
 !output/.gitkeep
 
 transactionParsing/venv
+
+# Safe files written during an incident by scripts/oft-controls/cut-off-chain.sh
+output/cut-off/
