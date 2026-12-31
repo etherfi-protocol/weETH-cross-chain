@@ -3,6 +3,7 @@ pragma solidity ^0.8.22;
 
 import {ControlsBase, console} from "./ControlsBase.sol";
 import {ILayerZeroEndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+import {IMessageLibManager} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLibManager.sol";
 
 /**
  * @notice Prepares the transactions that cut one chain off from the weETH OFT on another chain. Reads everything
@@ -14,7 +15,10 @@ import {ILayerZeroEndpointV2} from "@layerzerolabs/lz-evm-protocol-v2/contracts/
  * cannot fork it, so the script reads and simulates through eth_call.
  *
  * Step 1 pauses the lane. Any PAUSER can send it. Step 2 is a Safe transaction from the UNPAUSER that switches the
- * lane's LayerZero libraries to BLOCKED_LIB. A chain that does not run the OFT controls has no lane pause: the script
+ * lane's LayerZero libraries to BLOCKED_LIB. When the lane was already on BLOCKED_LIB, its previous receive library
+ * can still have an open grace period, and only the LayerZero delegate can end that. The script writes the file for a
+ * delegate that is a Safe. For any other delegate it prints the call and reverts, after the other files are written.
+ * A chain that does not run the OFT controls has no lane pause: the script
  * writes the whole-bridge pause instead and reverts, so the run does not count that chain as cut off.
  *
  * Files go to <CUT_OFF_OUT>/<COMPROMISED_EID>/ (default output/cut-off).
@@ -53,6 +57,7 @@ contract CutOffChain is ControlsBase {
         _pauseLane(pausers);
         _blockLibraries();
         _noteNativeMinting(pausers[0]);
+        _endGracePeriod();
         console.log("RESULT READY");
     }
 
@@ -66,12 +71,12 @@ contract CutOffChain is ControlsBase {
         bytes memory data = abi.encodeWithSignature("setLanePaused(uint32,bool)", eid, true);
         for (uint256 i = 0; i < pausers.length; i++) {
             uint256 id = vm.snapshotState();
-            _simulate(pausers[i], data);
+            _simulate(pausers[i], target.oft, data);
             require(_lanePaused(), "simulation: the lane is not paused after setLanePaused");
             vm.revertToState(id);
         }
         _writeFor(pausers, "1-pause-lane", data);
-        _simulate(pausers[0], data);
+        _simulate(pausers[0], target.oft, data);
     }
 
     function _blockLibraries() private {
@@ -85,9 +90,40 @@ contract CutOffChain is ControlsBase {
         require(safe != address(0), string.concat(target.name, ": no Safe holds UNPAUSER"));
         console.log("STEP 2: block the LayerZero libraries, from the UNPAUSER Safe", safe);
         bytes memory data = abi.encodeWithSignature("blockPathway(uint32)", eid);
-        _simulate(safe, data);
+        _simulate(safe, target.oft, data);
         require(_blocked(blockedLib), "simulation: the libraries are not blocked after blockPathway");
         _writeSafeFile(_file("2-block-libraries-safe"), safe, target.oft, data);
+    }
+
+    /// @dev blockPathway leaves a receive side that is already on BLOCKED_LIB alone, and with it the grace period in
+    /// which the endpoint still accepts the previous library. Runs last, on the state after the earlier steps.
+    function _endGracePeriod() private {
+        address oldLib = _openGracePeriod();
+        if (oldLib == address(0)) return;
+        address delegate = _staticAddress(target.endpoint, abi.encodeWithSignature("delegates(address)", target.oft));
+        bytes memory data =
+            abi.encodeCall(IMessageLibManager.setReceiveLibraryTimeout, (target.oft, eid, oldLib, uint256(0)));
+        console.log("STEP 2b: end the grace period of the previous receive library", oldLib);
+        console.log("  sender, the LayerZero delegate", delegate);
+        _simulate(delegate, target.endpoint, data);
+        require(_openGracePeriod() == address(0), "simulation: the grace period is still open");
+        if (_isSafe(delegate)) return _writeSafeFile(_file("2-end-grace-period-safe"), delegate, target.endpoint, data);
+        console.log("  to   ", target.endpoint);
+        console.log("  data ", vm.toString(data));
+        revert(
+            string.concat(
+                target.name, ": the previous receive library can still verify. The LayerZero delegate ",
+                vm.toString(delegate), " must call setReceiveLibraryTimeout(", vm.toString(target.oft), ", ",
+                vm.toString(eid), ", ", vm.toString(oldLib), ", 0) on the endpoint ", vm.toString(target.endpoint)
+            )
+        );
+    }
+
+    /// @dev The library that can still verify next to the current one, or zero. The endpoint counts in blocks.
+    function _openGracePeriod() private view returns (address) {
+        (address lib, uint256 expiry) =
+            ILayerZeroEndpointV2(target.endpoint).receiveLibraryTimeout(target.oft, eid);
+        return expiry > block.number ? lib : address(0);
     }
 
     /// @dev The fallback for a chain without the controls. It stops every lane of the chain.
@@ -103,7 +139,7 @@ contract CutOffChain is ControlsBase {
                 continue;
             }
             uint256 id = vm.snapshotState();
-            _simulate(pausers[i], data);
+            _simulate(pausers[i], target.oft, data);
             require(_bridgePaused(), "simulation: the bridge is not paused after pauseBridge");
             vm.revertToState(id);
         }
@@ -117,7 +153,7 @@ contract CutOffChain is ControlsBase {
         if (minters.length == 0) return;
         console.log("NOTE: native minting is on here, minter %s. A lane pause does not stop it.", minters[0]);
         uint256 id = vm.snapshotState();
-        if (!_bridgePaused()) _simulate(pauser, abi.encodeWithSignature("pauseBridge()"));
+        if (!_bridgePaused()) _simulate(pauser, target.oft, abi.encodeWithSignature("pauseBridge()"));
         _prankFunded(minters[0]);
         (bool minted, ) = target.oft.call(abi.encodeWithSignature("mint(address,uint256)", minters[0], 1));
         vm.revertToState(id);
@@ -198,9 +234,9 @@ contract CutOffChain is ControlsBase {
     // simulation and files
     // ---------------------------------------------------------------------------------------------
 
-    function _simulate(address from, bytes memory data) private {
+    function _simulate(address from, address to, bytes memory data) private {
         _prankFunded(from);
-        (bool ok, bytes memory ret) = target.oft.call(data);
+        (bool ok, bytes memory ret) = to.call(data);
         require(ok, string.concat("simulation from ", vm.toString(from), " reverted: ", vm.toString(ret)));
     }
 
@@ -236,9 +272,9 @@ contract CutOffChain is ControlsBase {
     }
 
     function _removeFiles() private {
-        string[5] memory steps = [
+        string[6] memory steps = [
             "1-pause-lane-eoa", "1-pause-lane-safe", "1-pause-whole-bridge-eoa", "1-pause-whole-bridge-safe",
-            "2-block-libraries-safe"
+            "2-block-libraries-safe", "2-end-grace-period-safe"
         ];
         for (uint256 i = 0; i < steps.length; i++) _removeFile(_file(steps[i]));
     }

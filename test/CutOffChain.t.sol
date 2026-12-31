@@ -107,6 +107,45 @@ contract CutOffChainTest is InkChain {
         assertFalse(vm.exists(_file("skip", "2-block-libraries-safe")), "step 2 file for a blocked lane");
     }
 
+    function test_OpenGracePeriod_GetsItsOwnFileFromASafeDelegate_AndFailsOtherwise() public {
+        address oldLib = makeAddr("oldLib");
+        vm.startPrank(address(oft));
+        endpoint.setReceiveLibrary(address(oft), BASE_EID, oldLib, 0);
+        endpoint.setReceiveLibrary(address(oft), BASE_EID, blockedLib, 100);
+        vm.stopPrank();
+        string memory end = "2-end-grace-period-safe";
+
+        // the timelock is the delegate: no Safe can send the call, so the run fails and names it
+        CutOffChainHarness script = new CutOffChainHarness("cache/cut-off-test/grace");
+        try script.cutOff("ink", BASE_EID) {
+            revert("a lane with an open grace period counted as cut off");
+        } catch Error(string memory reason) {
+            string memory call = string.concat(
+                vm.toString(timelock), " must call setReceiveLibraryTimeout(", vm.toString(address(oft)), ", 30184, ",
+                vm.toString(oldLib), ", 0) on the endpoint ", vm.toString(address(endpoint))
+            );
+            assertTrue(vm.contains(reason, call), reason);
+        }
+        assertFalse(vm.exists(_file("grace", end)), "file for a delegate that is not a Safe");
+        assertTrue(vm.exists(_file("grace", "1-pause-lane-eoa")), "step 1 is still written");
+        assertTrue(vm.exists(_file("grace", "2-block-libraries-safe")), "the send side still needs step 2");
+
+        vm.prank(timelock);
+        oft.setDelegate(SAFE);
+        uint256 id = vm.snapshotState();
+        _run("grace");
+        vm.revertToState(id);
+        _sendSafeFile(_file("grace", end));
+        (, uint256 expiry) = endpoint.receiveLibraryTimeout(address(oft), BASE_EID);
+        assertEq(expiry, 0, "the grace period is over");
+
+        // both sides blocked and no open grace period: nothing is left for step 2
+        vm.prank(SAFE);
+        oft.blockPathway(BASE_EID);
+        _run("grace");
+        assertFalse(vm.exists(_file("grace", end)), "file for a grace period that is over");
+    }
+
     function test_NoLiveLane_WritesNothing() public {
         vm.prank(timelock);
         oft.setPeer(BASE_EID, bytes32(0));

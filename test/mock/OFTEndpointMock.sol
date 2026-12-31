@@ -7,10 +7,16 @@ import {MessagingParams, MessagingFee, MessagingReceipt, Origin} from "@layerzer
  * @title OFTEndpointMock
  * @dev Endpoint mock that accepts OFT sends and records the last message, so unit tests can run
  * the full `send` path without LayerZero libraries. It also records the last clear, nilify or burn
- * call and keeps the OApp's send and receive libraries. Like EndpointV2 it accepts these calls only from the
- * OApp itself and reverts when a library is set to its current value.
+ * call and keeps the OApp's send and receive libraries. Like EndpointV2 it reverts when a library is set to its
+ * current value and keeps the previous receive library for the grace period. It accepts these calls only from the
+ * OApp itself, except the grace period, which the delegate can change too.
  */
 contract OFTEndpointMock {
+    struct Timeout {
+        address lib;
+        uint256 expiry;
+    }
+
     uint32 public immutable eid;
     uint256 public constant NATIVE_FEE = 0.001 ether;
 
@@ -22,6 +28,7 @@ contract OFTEndpointMock {
     mapping(uint32 => address) internal sendLibrary;
     mapping(uint32 => address) internal receiveLibrary;
     uint256 public lastGracePeriod;
+    mapping(address oapp => mapping(uint32 => Timeout)) public receiveLibraryTimeout;
     uint256 public libraryCalls;
 
     mapping(address oapp => address) public delegates;
@@ -83,9 +90,17 @@ contract OFTEndpointMock {
     function setReceiveLibrary(address _oapp, uint32 _eid, address _lib, uint256 _gracePeriod) external {
         if (msg.sender != _oapp) revert Unauthorized();
         if (receiveLibrary[_eid] == _lib) revert LZ_SameValue();
+        if (_gracePeriod == 0) delete receiveLibraryTimeout[_oapp][_eid];
+        else receiveLibraryTimeout[_oapp][_eid] = Timeout(receiveLibrary[_eid], block.number + _gracePeriod);
         receiveLibrary[_eid] = _lib;
         lastGracePeriod = _gracePeriod;
         libraryCalls++;
+    }
+
+    function setReceiveLibraryTimeout(address _oapp, uint32 _eid, address _lib, uint256 _expiry) external {
+        if (msg.sender != _oapp && msg.sender != delegates[_oapp]) revert Unauthorized();
+        if (_expiry == 0) delete receiveLibraryTimeout[_oapp][_eid];
+        else receiveLibraryTimeout[_oapp][_eid] = Timeout(_lib, _expiry);
     }
 
     function isDefaultSendLibrary(address, uint32 _eid) external view returns (bool) {

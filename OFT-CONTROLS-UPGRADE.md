@@ -323,8 +323,9 @@ Set `WEETH_RPC_<chain>` for each chain. Without it the script uses the registry 
 
 - `ready to cut off`: the files for steps 1 and 2 are written.
 - `nothing to do`: the chain has no live lane to `<eid>`, or it is the chain being cut off.
-- `NOT CUT OFF`: the script failed, or the chain does not run these controls yet. In the second case the
-  only file is `<chain>-1-pause-whole-bridge-*.json`, which stops every lane of that chain.
+- `NOT CUT OFF`: the script failed, a grace period from step 2 is still open, or the chain does not run these
+  controls yet. In the last case the only files are `<chain>-1-pause-whole-bridge-*.json`, which stop every
+  lane of that chain.
 
 The script exits with an error when any chain is `NOT CUT OFF`, or when no chain has a lane to `<eid>`.
 
@@ -335,6 +336,13 @@ Send the transactions in this order:
    on a chain. Do this first, because it also holds messages that LayerZero has already verified.
 2. Block the libraries on every chain: `<chain>-2-block-libraries-safe.json`, signed by the `UNPAUSER` Safe.
    LayerZero then verifies nothing new on the lane, even if someone unpauses it.
+
+   If the receive side was already on `BLOCKED_LIB`, the previous library can still verify until its grace
+   period ends. The script finds this and prints `STEP 2b`. Only the LayerZero delegate can end the period
+   early. When the delegate is a Safe, sign `<chain>-2-end-grace-period-safe.json`. When it is a timelock, the
+   script reports the chain as `NOT CUT OFF` and prints the call and the sender for you to schedule. The files
+   for steps 1 and 2 are still written. Send them first, because the lane pause holds any message that arrives
+   in the meantime.
 3. Later, when the decision is final, close the lane with `setPeer(<eid>, 0)` through the owner timelock: 48
    hours on Ethereum, 72 hours on the L2s. The script does not write this batch.
 

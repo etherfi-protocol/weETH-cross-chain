@@ -55,7 +55,7 @@ main() {
       nothing+=("$chain")
     fi
     printf '\n==== %s\n' "$chain"
-    grep -E '^ *(chain|RESULT|PAUSER|WARNING|NOTE|STEP|FALLBACK|This OFT|to|data|wrote|simulated)|^Error' \
+    grep -E '^ *(chain|RESULT|PAUSER|WARNING|NOTE|STEP|FALLBACK|This OFT|sender|to|data|wrote|simulated)|^Error' \
       "$FOLDER/$chain.log" || tail -n 5 "$FOLDER/$chain.log"
   done
 
