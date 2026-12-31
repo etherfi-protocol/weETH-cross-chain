@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.22;
 
-import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
@@ -19,6 +18,7 @@ import {UpgradeBatch} from "../scripts/oft-controls/UpgradeBatch.s.sol";
 import {DeployImpl} from "../scripts/oft-controls/DeployImpl.s.sol";
 import {CutOffChain} from "../scripts/oft-controls/CutOffChain.s.sol";
 import {CheckUpgrade} from "../scripts/oft-controls/CheckUpgrade.s.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
 interface IOFTCommon {
     function owner() external view returns (address);
@@ -64,7 +64,7 @@ contract UpgradeBatchWithPolicy is UpgradeBatch {
  * time:
  *   forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test test_Fork_base --threads 1
  */
-contract OFTControlsUpgradeForkTest is Test {
+contract OFTControlsUpgradeForkTest is ChainFork {
     address constant L1_WEETH = 0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee;
     uint32 constant ETH_EID = 30101;
     uint32 constant BASE_EID = 30184;
@@ -113,7 +113,9 @@ contract OFTControlsUpgradeForkTest is Test {
 
     function _run(string memory name) internal {
         Target memory c = _load(name);
-        _fork(name);
+        uint256 blockNumber = vm.envOr(string.concat("WEETH_FORK_BLOCK_", name), uint256(0));
+        if (blockNumber == 0) _fork(name);
+        else _forkAt(name, blockNumber);
         policy = vm.readFile("registry/oft-controls.json");
         assertTrue(IOFTCommon(c.oft).peers(c.peerEid) != bytes32(0), "no peer for test lane");
 
@@ -192,15 +194,6 @@ contract OFTControlsUpgradeForkTest is Test {
         c.adapter = keccak256(bytes(name)) == keccak256("ethereum");
         // the lane we exercise: L2s talk to Ethereum, the L1 adapter talks to Base
         c.peerEid = c.adapter ? BASE_EID : ETH_EID;
-    }
-
-    function _fork(string memory name) internal {
-        string memory registryRpc =
-            vm.parseJsonString(vm.readFile("registry/chains.json"), string.concat(".", name, ".RPC_URL"));
-        string memory rpc = vm.envOr(string.concat("WEETH_RPC_", name), registryRpc);
-        uint256 blockNumber = vm.envOr(string.concat("WEETH_FORK_BLOCK_", name), uint256(0));
-        if (blockNumber == 0) vm.createSelectFork(rpc);
-        else vm.createSelectFork(rpc, blockNumber);
     }
 
     // ---------------------------------------------------------------------------------------------

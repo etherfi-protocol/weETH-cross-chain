@@ -20,6 +20,9 @@ solc_version = "0.8.22"
 # incremental build keeps the old copy after a contract changes, so the comparison would use old source.
 dynamic_test_linking = false
 
+# The fork suites deploy and upgrade through live contracts, which takes more gas than one block allows.
+disable_block_gas_limit = true
+
 # remove the hash of the metadata for more deterministic code 
 bytecode_hash = 'none'
 

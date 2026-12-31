@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.22;
 
-import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
 import {ICreditRedirect} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
@@ -13,6 +12,7 @@ import {EtherfiOFTUpgradeable} from "../contracts/EtherfiOFTUpgradeable.sol";
 import {EtherfiOFTAdapterUpgradeable} from "../contracts/EtherFiOFTAdapterUpgradeable.sol";
 import {OFTControls} from "../contracts/OFTControls.sol";
 import {DeliveryGas} from "../utils/DeliveryGas.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
 /// @dev Delivers a packet with an exact gas limit, as LayerZero's executor does with the lzReceive option.
 contract GasLimitedExecutor {
@@ -37,7 +37,7 @@ contract GasLimitedExecutor {
  *   forge test --isolate --network monad --match-path test/DeliveryGasFork.t.sol --match-test test_Fork_monad -vv
  * Reads WEETH_RPC_<chain>, or the registry RPC.
  */
-contract DeliveryGasForkTest is Test {
+contract DeliveryGasForkTest is ChainFork {
     address constant L1_WEETH = 0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee;
 
     address endpoint;
@@ -65,7 +65,7 @@ contract DeliveryGasForkTest is Test {
     function _run(string memory name, uint32 eid) internal {
         string memory json = vm.readFile("registry/chains.json");
         string memory p = string.concat(".", name);
-        vm.createSelectFork(vm.envOr(string.concat("WEETH_RPC_", name), vm.parseJsonString(json, string.concat(p, ".RPC_URL"))));
+        _fork(name);
         oft = vm.parseJsonAddress(json, string.concat(p, ".OFT"));
         endpoint = vm.parseJsonAddress(json, string.concat(p, ".L2_ENDPOINT"));
         address blockedLib = vm.parseJsonAddress(json, string.concat(p, ".BLOCKED_LIB"));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import {Test} from "forge-std/Test.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 import {EtherfiL2ExchangeRateProvider} from "../contracts/native-minting/EtherfiL2ExchangeRateProvider.sol";
 import {EtherFiTimelock} from "../contracts/EtherFiTimelock.sol";
 import {IAggregatorV3} from "../interfaces/IAggregatorV3.sol";
@@ -13,11 +13,11 @@ interface IUpgradeAdmin {
 
 /**
  * @dev Forks Optimism and Base, then upgrades the live rate provider through the timelock in one batch:
- * the new implementation and the first bounds. Skipped unless the fork RPC is set.
+ * the new implementation and the first bounds.
  *
- *   OP_FORK_RPC=... BASE_FORK_RPC=... forge test --match-path test/L2RateBoundsUpgrade.t.sol -vv
+ *   WEETH_RPC_op=... WEETH_RPC_base=... forge test --match-path test/L2RateBoundsUpgrade.t.sol -vv
  */
-contract L2RateBoundsUpgradeTest is Test {
+contract L2RateBoundsUpgradeTest is ChainFork {
     address constant ETH = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
     bytes32 constant ADMIN_SLOT = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
     EtherFiTimelock constant TIMELOCK = EtherFiTimelock(payable(0x851Dd540f4D2Ec78120De0a0cc87B21EdE5Df5C6));
@@ -32,19 +32,13 @@ contract L2RateBoundsUpgradeTest is Test {
     uint256 constant ABOVE_BPS = 500;
 
     function test_optimism_upgradeThroughTimelock() public {
-        _fork("OP_FORK_RPC");
+        _fork("op");
         _upgradeAndCheck(EtherfiL2ExchangeRateProvider(OP_PROVIDER));
     }
 
     function test_base_upgradeThroughTimelock() public {
-        _fork("BASE_FORK_RPC");
+        _fork("base");
         _upgradeAndCheck(EtherfiL2ExchangeRateProvider(BASE_PROVIDER));
-    }
-
-    function _fork(string memory rpcEnv) internal {
-        string memory rpc = vm.envOr(rpcEnv, string(""));
-        vm.skip(bytes(rpc).length == 0);
-        vm.createSelectFork(rpc);
     }
 
     function _upgradeAndCheck(EtherfiL2ExchangeRateProvider provider) internal {

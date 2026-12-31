@@ -389,8 +389,7 @@ verified on the live endpoint. Last, `UNPAUSER` revokes the pausers and blocks t
 lane still sends and receives, and the delegate restores the blocked lane. Run one chain at a time:
 
 ```bash
-forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test 'test_Fork_base\(' \
-  --disable-block-gas-limit --threads 1
+forge test --match-path test/OFTControlsUpgradeFork.t.sol --match-test 'test_Fork_base\(' --threads 1
 ```
 
 `test/DeliveryGasFork.t.sol` measures the delivery gas above. It fails when a delivery on a used lane needs
@@ -398,7 +397,7 @@ more than 80% of the policy value, or when the first delivery after the upgrade 
 
 ```bash
 forge test --match-path test/DeliveryGasFork.t.sol --match-test 'test_Fork_base\(' \
-  --isolate --disable-block-gas-limit -vv
+  --isolate -vv
 ```
 
 Both read `WEETH_RPC_<chain>` when set and the registry RPC otherwise. Add `--network monad` for Monad.

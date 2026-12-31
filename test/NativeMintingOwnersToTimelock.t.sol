@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "forge-std/Test.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 
 import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
@@ -17,9 +17,9 @@ interface IDelegates {
 /**
  * @dev Replays the bundles listed in NATIVE-MINTING-UPGRADE-TIMELOCK.md against live state, as the accounts that sign
  * them, and checks who holds each authority afterwards.
- * Needs L1_FORK_RPC, OP_FORK_RPC, BASE_FORK_RPC and PLASMA_FORK_RPC. A test is skipped when its RPC is not set.
+ * Reads WEETH_RPC_<chain>, or the registry RPC.
  */
-contract NativeMintingOwnersToTimelockTest is Test {
+contract NativeMintingOwnersToTimelockTest is ChainFork {
     address constant L1_TIMELOCK = 0x9f26d4C958fD811A1F59B01B86Be7dFFc9d20761;
     address constant L2_TIMELOCK = 0x851Dd540f4D2Ec78120De0a0cc87B21EdE5Df5C6;
     address constant L1_CONTROLLER = 0x2aCA71020De61bb532008049e1Bd41E451aE8AdC;
@@ -50,7 +50,7 @@ contract NativeMintingOwnersToTimelockTest is Test {
     }
 
     function test_ethereum_receivers_and_dummy_tokens_move_to_the_timelock() public {
-        _fork("L1_FORK_RPC");
+        _fork("ethereum");
 
         _runBundle("ethereum-NativeMinting-Receivers-DummyTokens-ToTimelock", L1_CONTROLLER);
 
@@ -73,17 +73,17 @@ contract NativeMintingOwnersToTimelockTest is Test {
     }
 
     function test_optimism_pool_delegate_moves_to_the_timelock() public {
-        _fork("OP_FORK_RPC");
+        _fork("op");
         _assertDelegateMoves("optimism", 0xC9475e18E2C5C26EA6ADCD55fabE07920beA887e);
     }
 
     function test_base_pool_delegate_moves_to_the_timelock() public {
-        _fork("BASE_FORK_RPC");
+        _fork("base");
         _assertDelegateMoves("base", 0xc38e046dFDAdf15f7F56853674242888301208a5);
     }
 
     function test_plasma_oft_loses_timelock_admin() public {
-        _fork("PLASMA_FORK_RPC");
+        _fork("plasma");
         TimelockController timelock = TimelockController(payable(L2_TIMELOCK));
         assertTrue(timelock.hasRole(0x00, OFT), "already revoked");
 
@@ -130,11 +130,5 @@ contract NativeMintingOwnersToTimelockTest is Test {
 
     function _tx(uint256 i, string memory field) private pure returns (string memory) {
         return string.concat(".transactions[", vm.toString(i), "]", field);
-    }
-
-    function _fork(string memory rpcEnv) private {
-        string memory rpc = vm.envOr(rpcEnv, string(""));
-        vm.skip(bytes(rpc).length == 0);
-        vm.createSelectFork(rpc);
     }
 }

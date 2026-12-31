@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import "forge-std/StdJson.sol";
+import {ChainFork} from "./base/ChainFork.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { MessagingFee, Origin } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import { IOFT, SendParam } from "@layerzerolabs/lz-evm-oapp-v2/contracts/oft/interfaces/IOFT.sol";
@@ -53,7 +54,9 @@ struct UlnConfig {
 //
 // In-flight drainage is a cross-chain nonce comparison and cannot be asserted from a single fork;
 // `node tools/inflight-check.mjs --dvn` covers it.
-contract DvnCanaryToP2PTest is Test {
+//
+// Reads WEETH_RPC_<chain>, or the registry RPC. Monad needs `--network monad`.
+contract DvnCanaryToP2PTest is ChainFork {
     using stdJson for string;
 
     uint32 constant CONFIG_TYPE_ULN = 2;
@@ -123,15 +126,7 @@ contract DvnCanaryToP2PTest is Test {
 
     function _runChain(uint256 i) internal returns (uint256 asserted) {
         string memory p = _base(i);
-        string memory rpc = vm.envOr(
-            json.readString(string.concat(p, ".rpcEnv")),
-            json.readString(string.concat(p, ".rpcFallback"))
-        );
-        if (bytes(rpc).length == 0) {
-            emit log_named_string("SKIP (no rpc)", json.readString(string.concat(p, ".name")));
-            return 0;
-        }
-        vm.createSelectFork(rpc);
+        _fork(json.readString(string.concat(p, ".name")));
         assertEq(block.chainid, json.readUint(string.concat(p, ".chainId")), "wrong fork chainid");
 
         Cfg memory c = _load(i);
@@ -250,7 +245,6 @@ contract DvnCanaryToP2PTest is Test {
         uint256 amount = 1e15; // 0.001 weETH; a multiple of 1e12 so no shared-decimal dust is lost
 
         // ---- outbound
-        vm.deal(sender, 100 ether);
         deal(token, sender, amount);
         vm.prank(sender);
         IERC20(token).approve(c.oft, amount);
@@ -269,6 +263,7 @@ contract DvnCanaryToP2PTest is Test {
         assertGt(fee.nativeFee, 0, string.concat(c.name, ": quoteSend returned a zero fee"));
 
         uint256 beforeBal = IERC20(token).balanceOf(sender);
+        vm.deal(sender, fee.nativeFee);
         vm.recordLogs();
         vm.prank(sender);
         IOFT(c.oft).send{value: fee.nativeFee}(p, fee, sender);

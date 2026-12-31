@@ -154,13 +154,19 @@ contract L2Constants {
     // Construct an array of all the L2s that are currently supported
     ConfigPerL2[] L2s;
 
-    // Loads deployment target from registry/chains.json using TARGET_CHAIN env var.
+    // The registry key of the deployment target. A test overrides it instead of setting TARGET_CHAIN, which every
+    // parallel test shares.
+    function _targetChain() internal view virtual returns (string memory) {
+        return Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).envOr("TARGET_CHAIN", string(""));
+    }
+
+    // Loads the deployment target from registry/chains.json.
     // TARGET_CHAIN is required — reverts if unset.
     // RPC_URL is optional (may be absent for chains without a public RPC).
     function _loadTarget() internal {
         // Access cheatcodes via the magic address; works in Script and Test contexts.
         Vm _vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-        string memory key = _vm.envOr("TARGET_CHAIN", string(""));
+        string memory key = _targetChain();
         require(bytes(key).length > 0, "TARGET_CHAIN env var required");
         string memory j = _vm.readFile("registry/chains.json");
 
